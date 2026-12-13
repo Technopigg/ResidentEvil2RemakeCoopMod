@@ -176,6 +176,11 @@ public class CoopNet {
     // Which role makes the best ghost is what this step finds out.
 
     static readonly List<via.Prefab> s_prefabs = new();
+    static readonly List<app.ropeway.SurvivorPrefabInfo> s_infos = new();
+    static readonly List<bool> s_prefabReady = new();
+    static volatile int s_loadRequest = -1;
+    static volatile bool s_forceVisibleRequested;
+    static string s_ghostInfo = "";
     static readonly List<string> s_prefabLabels = new();
     static volatile bool s_scanRequested, s_despawnRequested;
     static volatile int s_spawnRequest = -1;
@@ -198,11 +203,17 @@ public class CoopNet {
         if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); }
         int idx = s_spawnRequest;
         if (idx >= 0) { s_spawnRequest = -1; SpawnGhost(idx); }
+        int li = s_loadRequest;
+        if (li >= 0) { s_loadRequest = -1; LoadPrefab(li); }
+        if (s_forceVisibleRequested) { s_forceVisibleRequested = false; ForceVisible(); }
+        if (s_ghost != null && (s_clock.ElapsedMilliseconds % 500) < 20) DescribeGhost();
     }
 
     static void ScanPrefabs() {
         s_prefabs.Clear();
         s_prefabLabels.Clear();
+        s_infos.Clear();
+        s_prefabReady.Clear();
         try {
             var sm = API.GetManagedSingletonT<app.ropeway.SurvivorManager>();
             if (sm == null) { s_ghostStatus = "SurvivorManager not found"; return; }
@@ -215,6 +226,8 @@ public class CoopNet {
                 string path = prefab?.Path ?? "(no prefab)";
                 bool ready = prefab != null && prefab.Ready;
                 s_prefabs.Add(prefab);
+                s_infos.Add(info);
+                s_prefabReady.Add(ready);
                 s_prefabLabels.Add($"{info.RoleType} {info.SurvivorType}  {(ready ? "ready" : "not loaded")}  {path}");
                 API.LogInfo($"[CoopNet] prefab {i}: {s_prefabLabels[^1]}");
             }
@@ -236,6 +249,7 @@ public class CoopNet {
             s_ghost = prefab.instantiate(pos);
             s_ghostStatus = s_ghost != null ? $"Spawned: {s_prefabLabels[idx]}" : "instantiate returned null";
             API.LogInfo("[CoopNet] " + s_ghostStatus);
+            if (s_ghost != null) { DescribeGhost(); API.LogInfo("[CoopNet] body: " + s_ghostInfo.Replace("\n", " | ")); }
         } catch (Exception e) {
             s_ghost = null;
             s_ghostStatus = "Spawn failed: " + e.Message;
@@ -243,10 +257,71 @@ public class CoopNet {
         }
     }
 
+    // Ask the game to stream a prefab in. It loads in the background; scan again after a moment.
+    static void LoadPrefab(int idx) {
+        try {
+            if (idx >= s_infos.Count) return;
+            var info = s_infos[idx];
+            var sm = API.GetManagedSingletonT<app.ropeway.SurvivorManager>();
+            sm.loadPrefab(info);
+            s_ghostStatus = $"Load requested for {s_prefabLabels[idx].Split("  ")[0]}; press Scan again in a few seconds";
+            API.LogInfo("[CoopNet] " + s_ghostStatus);
+        } catch (Exception e) {
+            s_ghostStatus = "Load failed: " + e.Message;
+            API.LogError("[CoopNet] " + s_ghostStatus);
+        }
+    }
+
+    // Turn drawing and updating on for the body and everything parented under it.
+    static void ForceVisible() {
+        if (s_ghost == null) { s_ghostStatus = "No body to show"; return; }
+        int n = 0;
+        try {
+            var stack = new Stack<via.Transform>();
+            stack.Push(s_ghost.Transform);
+            while (stack.Count > 0 && n < 500) {
+                var t = stack.Pop();
+                var go = t.GameObject;
+                if (go != null) { go.DrawSelf = true; go.UpdateSelf = true; n++; }
+                foreach (var c in t.Children) stack.Push(c);
+            }
+            s_ghostStatus = $"Forced {n} objects visible";
+        } catch (Exception e) {
+            s_ghostStatus = $"Force visible stopped after {n}: {e.Message}";
+        }
+        API.LogInfo("[CoopNet] " + s_ghostStatus);
+    }
+
+    // What the spawned body looks like to the engine, to find out why it might not show.
+    static void DescribeGhost() {
+        try {
+            var go = s_ghost;
+            var p = go.Transform.Position;
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"Name {go.Name}  Draw {go.Draw}/{go.DrawSelf}  Update {go.Update}/{go.UpdateSelf}\n");
+            sb.Append($"Pos ({p.x:F2}, {p.y:F2}, {p.z:F2})  Folder {go.Folder?.Path ?? "-"}\n");
+            int kids = 0;
+            foreach (var c in go.Transform.Children) kids++;
+            sb.Append($"Child objects {kids}\nComponents:");
+            var comps = go.Components;
+            int count = 0;
+            foreach (var c in comps) {
+                if (c == null) continue;
+                sb.Append(count % 3 == 0 ? "\n  " : ", ");
+                sb.Append((c as IObject)?.GetTypeDefinition()?.FullName ?? "?");
+                if (++count >= 30) { sb.Append(" ..."); break; }
+            }
+            s_ghostInfo = sb.ToString();
+        } catch (Exception e) {
+            s_ghostInfo = "Describe failed: " + e.Message;
+        }
+    }
+
     static void DespawnGhost() {
         if (s_ghost == null) return;
         try { via.GameObject.destroy(s_ghost); } catch { }
         s_ghost = null;
+        s_ghostInfo = "";
         s_ghostStatus = "Body removed";
     }
 
@@ -317,9 +392,13 @@ public class CoopNet {
         if (ImGui.Button("Scan survivor prefabs")) s_scanRequested = true;
         ImGui.SameLine();
         if (ImGui.Button("Remove body")) s_despawnRequested = true;
+        ImGui.SameLine();
+        if (ImGui.Button("Force visible")) s_forceVisibleRequested = true;
         ImGui.Text(s_ghostStatus);
+        if (s_ghostInfo.Length > 0) ImGui.TextWrapped(s_ghostInfo);
         for (int i = 0; i < s_prefabLabels.Count; i++) {
-            if (ImGui.Button($"Spawn##{i}")) s_spawnRequest = i;
+            if (s_prefabReady[i]) { if (ImGui.Button($"Spawn##{i}")) s_spawnRequest = i; }
+            else if (ImGui.Button($"Load##{i}")) s_loadRequest = i;
             ImGui.SameLine();
             ImGui.Text(s_prefabLabels[i]);
         }
