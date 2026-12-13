@@ -181,6 +181,7 @@ public class CoopNet {
     static volatile int s_loadRequest = -1;
     static volatile bool s_forceVisibleRequested;
     static string s_ghostInfo = "";
+    static int s_dressFrames;             // >0 while we wait to dress a fresh body
     static readonly List<string> s_prefabLabels = new();
     static volatile bool s_scanRequested, s_despawnRequested;
     static volatile int s_spawnRequest = -1;
@@ -206,6 +207,7 @@ public class CoopNet {
         int li = s_loadRequest;
         if (li >= 0) { s_loadRequest = -1; LoadPrefab(li); }
         if (s_forceVisibleRequested) { s_forceVisibleRequested = false; ForceVisible(); }
+        if (s_dressFrames > 0 && s_ghost != null) { s_dressFrames--; if (TryDressGhost()) s_dressFrames = 0; }
         if (s_ghost != null && (s_clock.ElapsedMilliseconds % 500) < 20) DescribeGhost();
     }
 
@@ -249,7 +251,7 @@ public class CoopNet {
             s_ghost = prefab.instantiate(pos);
             s_ghostStatus = s_ghost != null ? $"Spawned: {s_prefabLabels[idx]}" : "instantiate returned null";
             API.LogInfo("[CoopNet] " + s_ghostStatus);
-            if (s_ghost != null) { DescribeGhost(); API.LogInfo("[CoopNet] body: " + s_ghostInfo.Replace("\n", " | ")); }
+            if (s_ghost != null) { s_dressFrames = 120; DescribeGhost(); API.LogInfo("[CoopNet] body: " + s_ghostInfo.Replace("\n", " | ")); }
         } catch (Exception e) {
             s_ghost = null;
             s_ghostStatus = "Spawn failed: " + e.Message;
@@ -269,6 +271,35 @@ public class CoopNet {
         } catch (Exception e) {
             s_ghostStatus = "Load failed: " + e.Message;
             API.LogError("[CoopNet] " + s_ghostStatus);
+        }
+    }
+
+    // A survivor prefab is only a skeleton plus props (hence the floating flashlight). Its body, face and
+    // hair are separate costume prefabs that SurvivorCostumeChanger attaches. Copy the local player's
+    // costume onto the spawned body so the changer builds the visible parts.
+    static _System.Type s_changerType;
+    static app.ropeway.survivor.SurvivorCostumeChanger GetChanger(via.GameObject go) {
+        s_changerType ??= app.ropeway.survivor.SurvivorCostumeChanger.REFType.GetRuntimeType().As<_System.Type>();
+        var c = go?.getComponent(s_changerType);
+        return c == null ? null : (c as IObject).As<app.ropeway.survivor.SurvivorCostumeChanger>();
+    }
+
+    static bool TryDressGhost() {
+        try {
+            var mine = GetChanger(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
+            var theirs = GetChanger(s_ghost);
+            if (mine == null || theirs == null) {
+                if (s_dressFrames == 1) s_ghostStatus = $"No costume changer found (mine {(mine != null)}, body {(theirs != null)})";
+                return false;
+            }
+            theirs.change(mine.SurvivorType, mine.CurrentCostume);
+            s_ghostStatus = $"Dressed body as {mine.SurvivorType} / {mine.CurrentCostume}";
+            API.LogInfo("[CoopNet] " + s_ghostStatus);
+            return true;
+        } catch (Exception e) {
+            s_ghostStatus = "Dress failed: " + e.Message;
+            API.LogError("[CoopNet] " + s_ghostStatus);
+            return true; // don't retry an error every frame
         }
     }
 
@@ -294,27 +325,31 @@ public class CoopNet {
 
     // What the spawned body looks like to the engine, to find out why it might not show.
     static void DescribeGhost() {
+        var sb = new System.Text.StringBuilder();
+        var go = s_ghost;
+        if (go == null) { s_ghostInfo = ""; return; }
+        void Try(string label, Func<string> f) {
+            try { sb.Append(label).Append(' ').Append(f()).Append("  "); }
+            catch (Exception e) { sb.Append(label).Append(" <").Append(e.Message).Append(">  "); }
+        }
+        Try("Name", () => go.Name);
+        Try("DrawSelf", () => go.DrawSelf.ToString());
+        Try("UpdateSelf", () => go.UpdateSelf.ToString());
+        Try("Pos", () => { var p = go.Transform.Position; return $"({p.x:F2}, {p.y:F2}, {p.z:F2})"; });
+        Try("Children", () => { int k = 0; foreach (var c in go.Transform.Children) k++; return k.ToString(); });
+        Try("Costume changer", () => GetChanger(go) != null ? "yes" : "no");
+        Try("Body mesh", () => GetChanger(go)?.BodyObject != null ? "yes" : "no");
+        sb.Append("\nComponents:");
         try {
-            var go = s_ghost;
-            var p = go.Transform.Position;
-            var sb = new System.Text.StringBuilder();
-            sb.Append($"Name {go.Name}  Draw {go.Draw}/{go.DrawSelf}  Update {go.Update}/{go.UpdateSelf}\n");
-            sb.Append($"Pos ({p.x:F2}, {p.y:F2}, {p.z:F2})  Folder {go.Folder?.Path ?? "-"}\n");
-            int kids = 0;
-            foreach (var c in go.Transform.Children) kids++;
-            sb.Append($"Child objects {kids}\nComponents:");
-            var comps = go.Components;
             int count = 0;
-            foreach (var c in comps) {
+            foreach (var c in go.Components) {
                 if (c == null) continue;
                 sb.Append(count % 3 == 0 ? "\n  " : ", ");
                 sb.Append((c as IObject)?.GetTypeDefinition()?.FullName ?? "?");
                 if (++count >= 30) { sb.Append(" ..."); break; }
             }
-            s_ghostInfo = sb.ToString();
-        } catch (Exception e) {
-            s_ghostInfo = "Describe failed: " + e.Message;
-        }
+        } catch (Exception e) { sb.Append(" <").Append(e.Message).Append('>'); }
+        s_ghostInfo = sb.ToString();
     }
 
     static void DespawnGhost() {
@@ -394,6 +429,8 @@ public class CoopNet {
         if (ImGui.Button("Remove body")) s_despawnRequested = true;
         ImGui.SameLine();
         if (ImGui.Button("Force visible")) s_forceVisibleRequested = true;
+        ImGui.SameLine();
+        if (ImGui.Button("Dress body")) s_dressFrames = 120;
         ImGui.Text(s_ghostStatus);
         if (s_ghostInfo.Length > 0) ImGui.TextWrapped(s_ghostInfo);
         for (int i = 0; i < s_prefabLabels.Count; i++) {
