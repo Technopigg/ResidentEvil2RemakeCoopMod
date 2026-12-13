@@ -54,6 +54,9 @@ Network protocol is now version 2 (adds facing), so rebuild FakePeer too.
 - One animation layer uses a motion bank the spawned body lacks; the menu shows its id.
 - Weapon finds are detected as "first time this gun is in my inventory this session", so taking a gun
   out of the item box for the first time also counts as a find.
+- Leon's body re-dressed as Claire may not show if Claire's costume isn't loaded in Leon's campaign;
+  if so, Load + Spawn ACTOR PL1000 or PLAYER PL1000 instead (Claire's prefabs, "not loaded" until requested).
+- A Leon skeleton holding Claire's guns (and the reverse) may lack the matching aim/shoot animations.
 - Items are still per player: there is no shared world yet, so both players can pick up their own copy
   of every item. World sync (step 7) fixes that.
 - The P2 marker uses a column-major camera matrix, verified on the Game Pass build.
@@ -80,3 +83,25 @@ found a weapon, `r` refuse gifts (tests the send-back path). FakePeer answers F5
 - **Saving**: the body is removed just before any manual save or autosave and comes back 4 s later
   (hooks on SaveDataManager.requestSaveGameData / requestSaveGameDataAuto).
 - **Partner disconnects or times out**: the body is removed. When they reconnect it is spawned again.
+
+## Step 6: Leon + Claire (protocol v5)
+Co-op model: in Leon's campaign the partner plays **Claire**, in Claire's campaign the partner plays **Leon**.
+The host plays the campaign's lead; joining ticks "I play the partner character" automatically.
+- The partner's own player is re-dressed as the other lead, and their body on the host's screen wears the
+  look the partner reports (character + costume).
+- **Counterpart guns**, paired by where each campaign hands them out:
+
+  | Leon | Claire | Where |
+  | --- | --- | --- |
+  | Matilda (WP0000) | SLS 60 (WP0800) | starting handguns |
+  | M19 (WP0100) | JMB Hp3 (WP0200) | second handguns (pairing is a guess) |
+  | W-870 shotgun (WP1000) | GM 79 grenade launcher (WP4100) | Safety Deposit Room locker |
+  | Lightning Hawk (WP3000) | MQ 11 SMG (WP2000) | S.T.A.R.S. office armory |
+  | Chemical Flamethrower (WP4200) | Spark Shot (WP4300) | sewer cage puzzle |
+
+  When one player finds a gun, the other gets their character's version. If the partner picks up the
+  lead's gun in their own world, it is swapped for their version on the spot.
+- **Ammo conversion**: ammo for the other lead's guns that the partner picks up becomes ammo for their own
+  counterpart gun (shells to grenade rounds x0.5, magnum rounds to SMG rounds x10, fuel to needles x0.5:
+  first guesses, tune in play). Handgun ammo is shared and not converted.
+- FakePeer looks like the other lead by default; add `leon` or `claire` to force one.

@@ -5,6 +5,7 @@
 //   dotnet run --project FakePeer -- join 1.2.3.4 39500
 //   dotnet run --project FakePeer -- host 39500   -> host, then press Join in the game
 //   add "circle" at the end to walk in a circle instead of following you
+//   add "leon" or "claire" to choose how FakePeer looks (default: the other lead from your game)
 //
 // Default: the fake player copies you 1 second late, 2 m to the side, animation included,
 // so its walk cycle matches its movement. "circle" mode moves it on its own.
@@ -27,12 +28,14 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 4; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 5; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7;
     const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
-    static int gameBullet;          // ammo item id of the game player's equipped gun
+    static int gameBullet;
+    static int gameLooksLike = -1, gameCostume = 1;
+    static int fakeLooksLike = -1;  // -1: the other lead from the game (Claire if the game is Leon); "leon"/"claire" args force it          // ammo item id of the game player's equipped gun
     static bool refuseGifts;        // 'r' toggles: send every gift straight back, to test refunds
 
     static UdpClient udp;
@@ -55,6 +58,9 @@ static class FakePeer {
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "join";
         bool host = mode == "host";
+        if (Array.Exists(args, a => a.Equals("leon", StringComparison.OrdinalIgnoreCase))) fakeLooksLike = 0;
+        if (Array.Exists(args, a => a.Equals("claire", StringComparison.OrdinalIgnoreCase))) fakeLooksLike = 1;
+        args = Array.FindAll(args, a => !a.Equals("leon", StringComparison.OrdinalIgnoreCase) && !a.Equals("claire", StringComparison.OrdinalIgnoreCase));
         bool circle = Array.Exists(args, a => a.Equals("circle", StringComparison.OrdinalIgnoreCase));
         if (circle) args = Array.FindAll(args, a => !a.Equals("circle", StringComparison.OrdinalIgnoreCase));
         isHost = host;
@@ -105,7 +111,9 @@ static class FakePeer {
                     x = h.x + 2f * (float)Math.Cos(h.yaw); y = h.y; z = h.z - 2f * (float)Math.Sin(h.yaw);
                     yaw = h.yaw; anim = h.anim;
                 }
-                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); w.Write(gameBullet); });
+                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); w.Write(gameBullet);
+                    int look = fakeLooksLike >= 0 ? fakeLooksLike : (gameLooksLike == 1 ? 0 : 1);
+                    w.Write(look); w.Write(gameCostume); });
 
                 if (now - lastPing >= 1000) {
                     lastPing = now;
@@ -250,6 +258,7 @@ static class FakePeer {
                         echoAnim = anim;
                         lock (histLock) history.Enqueue((clock.ElapsedMilliseconds, rx, ry, rz, ryaw, anim));
                         gameBullet = r.ReadInt32();
+                        gameLooksLike = r.ReadInt32(); int gc = r.ReadInt32(); if (gc >= 0) gameCostume = gc;
                         break;
                     }
                     case MsgReliable: {

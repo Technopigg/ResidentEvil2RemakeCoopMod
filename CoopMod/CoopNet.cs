@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 4; // 2: yaw; 3: animation layers; 4: equipped ammo + reliable events
+    const int ProtocolVersion = 5; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -374,6 +374,11 @@ public class CoopNet {
                 if (s_dressFrames == 1) s_ghostStatus = $"No costume changer found (mine {(mine != null)}, body {(theirs != null)})";
                 return false;
             }
+            if (s_remoteAppearanceType >= 0) {
+                s_dressedGhostAs = -2; // KeepGhostDressed applies the partner's own look
+                KeepGhostDressed();
+                return true;
+            }
             theirs.change(mine.SurvivorType, mine.CurrentCostume);
             s_ghostStatus = $"Dressed body as {mine.SurvivorType} / {mine.CurrentCostume}";
             API.LogInfo("[CoopNet] " + s_ghostStatus);
@@ -629,6 +634,7 @@ public class CoopNet {
             ImGui.Text($"Distance: {MathF.Sqrt(dx * dx + dy * dy + dz * dz):F1} m");
         }
         ImGui.Separator();
+        DrawCharacterUI();
         DrawItemsUI();
         ImGui.Separator();
         ImGui.Checkbox("Show P2 marker", ref s_showMarker);
@@ -693,6 +699,7 @@ public class CoopNet {
             s_udp = new UdpClient(new IPEndPoint(IPAddress.Any, 0)); // any free local port
             lock (s_lock) s_peer = new IPEndPoint(ip, s_port);
             s_role = Role.Guest;
+            s_playAsPartner = true;
             s_status = $"Joining {ip}:{s_port}...";
             StartReceive();
             SendHello(s_peer);
@@ -745,6 +752,7 @@ public class CoopNet {
             w.Write(l.Bank); w.Write(l.Motion); w.Write(l.Frame); w.Write(l.Speed);
         }
         w.Write(s_localMainBullet);
+        w.Write(s_appearanceType); w.Write(s_appearanceCostume);
     });
 
     static void Send(IPEndPoint to, Action<BinaryWriter> build) {
@@ -851,6 +859,7 @@ public class CoopNet {
                     s_remoteLayerCount = layerCount;
                 }
                 s_remoteMainBullet = r.ReadInt32();
+                s_remoteAppearanceType = r.ReadInt32(); s_remoteAppearanceCostume = r.ReadInt32();
                 break;
             }
             case MsgReliable: HandleReliable(r, from); break;
@@ -1125,8 +1134,8 @@ public class CoopNet {
     // ---------------- weapon finds ----------------
     // When a weapon appears in my inventory for the first time this session, tell the partner.
     // They get a different gun that uses the same ammo if one exists, otherwise the same gun.
-    enum WeaponRewardMode { Alternate, Same, Off }
-    static WeaponRewardMode s_weaponReward = WeaponRewardMode.Alternate;
+    enum WeaponRewardMode { Alternate, Same, Off, Counterpart }
+    static WeaponRewardMode s_weaponReward = WeaponRewardMode.Counterpart;
     static readonly HashSet<int> s_weaponsSeen = new();
     static readonly HashSet<int> s_weaponsFromPartner = new();
     static bool s_weaponsPrimed;
@@ -1149,6 +1158,7 @@ public class CoopNet {
         if (fresh.Count != 1) return;                                     // several at once = a load, not a pickup
         int found = fresh[0];
         if (s_weaponsFromPartner.Remove(found)) return;                   // it was a gift, not a find
+        if (ConvertFoundGun(inv, found)) found = Counterpart(found);       // partner character: swap for my version
         if (s_role == Role.None || s_weaponReward == WeaponRewardMode.Off) return;
         SendEvent(EvWeaponFound, w => { w.Write(found); w.Write(WeaponName(found)); });
         Toast($"You found {WeaponName(found)}; P2 gets a gun too");
@@ -1156,6 +1166,12 @@ public class CoopNet {
 
     static int PickRewardWeapon(int found, app.ropeway.survivor.Inventory inv) {
         if (s_weaponReward == WeaponRewardMode.Same) return found;
+        if (s_weaponReward == WeaponRewardMode.Counterpart) {
+            // The partner found their lead's gun; I get my character's version of it.
+            if (IsCharactersGun(found, MyCharacter())) return found; // they found one of mine (e.g. after a swap)
+            int c = Counterpart(found);
+            return c >= 0 ? c : found;
+        }
         int ammo = BulletItemForWeapon(found);
         if (ammo != 0) {
             // Same ammo, different gun, one I don't already have. Main story guns only (WP0000..WP4600).
@@ -1187,6 +1203,7 @@ public class CoopNet {
                         Toast($"No room for {name}, sent it back");
                     }
                 } else {
+                    s_expectedAmmo[id] = (s_expectedAmmo.TryGetValue(id, out var e0) ? e0 : 0) + number;
                     int got = AddItem(id, number);
                     if (got > 0) Toast($"P2 gave you {name} x{got}");
                     if (got < number) {
@@ -1252,6 +1269,7 @@ public class CoopNet {
         ImGui.Checkbox("Answer ammo requests automatically (up to half your stock)", ref s_autoShareAmmo);
         int mode = (int)s_weaponReward;
         ImGui.Text("When P2 finds a gun, I get:");
+        if (ImGui.RadioButton("my character's counterpart gun (Leon/Claire pairs)", mode == 3)) s_weaponReward = WeaponRewardMode.Counterpart;
         if (ImGui.RadioButton("a different gun with the same ammo", mode == 0)) s_weaponReward = WeaponRewardMode.Alternate;
         if (ImGui.RadioButton("the same gun", mode == 1)) s_weaponReward = WeaponRewardMode.Same;
         if (ImGui.RadioButton("nothing", mode == 2)) s_weaponReward = WeaponRewardMode.Off;
@@ -1299,6 +1317,7 @@ public class CoopNet {
     // Everything above that runs every frame, called from OnUpdate.
     static void UpdateItems(long now) {
         ReadLocalEquip();
+        UpdateCharacters(now);
         RefreshSlotView(now);
         int give = s_giveSlotRequest;
         if (give >= 0) { s_giveSlotRequest = -1; if (s_role != Role.None) GiveFromSlot(give, s_giveCount); else Toast("Not connected"); }
@@ -1306,5 +1325,175 @@ public class CoopNet {
         PollHotkeys();
         PumpEvents(now);
         ScanForNewWeapons(now);
+    }
+
+    // =====================================================================================
+    // Step 6: Leon + Claire. In Leon's campaign the partner plays Claire, in Claire's campaign Leon.
+    // =====================================================================================
+    // Each game still runs the campaign's own character underneath (same skeleton, same scripts).
+    // The partner's game re-dresses its player as the other lead, swaps that lead's guns for their
+    // counterparts, and converts ammo it can't use into ammo for its own guns.
+
+    const int Leon = 0, Claire = 1; // SurvivorDefine.SurvivorType PL0000 / PL1000
+    static bool s_playAsPartner;     // ticked automatically when joining; the host plays the campaign lead
+    static int s_appearanceType = -1, s_appearanceCostume = -1;      // what I look like (sent to the partner)
+    static int s_remoteAppearanceType = -1, s_remoteAppearanceCostume = -1;
+    static int s_dressedGhostAs = -2;
+    static long s_lastSelfDress;
+    static string s_charStatus = "";
+
+    static int ScenarioCharacter() {
+        try {
+            var pm = API.GetManagedSingletonT<app.ropeway.PlayerManager>();
+            return (int)pm.CurrentPlayerType == 1000 ? Claire : Leon;
+        } catch { return Leon; }
+    }
+    static int MyCharacter() => s_playAsPartner ? 1 - ScenarioCharacter() : ScenarioCharacter();
+    static string CharName(int c) => c == Claire ? "Claire" : c == Leon ? "Leon" : "?";
+
+    // Counterpart guns, paired by where each campaign hands them out (same rooms, same puzzles).
+    // ratio = how many of the Claire gun's ammo one round of the Leon gun's ammo is worth (guesses, tune in play).
+    static readonly (int leon, int claire, float ratio, string label)[] s_gunPairs = {
+        (1,  9,  1.0f, "Matilda / SLS 60 (starting handguns)"),
+        (2,  3,  1.0f, "M19 / JMB Hp3 (second handguns)"),
+        (11, 42, 0.5f, "W-870 shotgun / GM 79 grenade launcher (Safety Deposit Room locker)"),
+        (31, 21, 10f,  "Lightning Hawk magnum / MQ 11 SMG (S.T.A.R.S. office armory)"),
+        (43, 44, 0.5f, "Chemical Flamethrower / Spark Shot (sewer cage puzzle)"),
+    };
+
+    static int Counterpart(int weaponType) {
+        foreach (var p in s_gunPairs) {
+            if (p.leon == weaponType) return p.claire;
+            if (p.claire == weaponType) return p.leon;
+        }
+        return -1;
+    }
+    static bool IsCharactersGun(int weaponType, int character) {
+        foreach (var p in s_gunPairs) if ((character == Leon ? p.leon : p.claire) == weaponType) return true;
+        return false;
+    }
+
+    // Dress my own player as the character I play, every couple of seconds (area loads reset it).
+    static void KeepSelfDressed(long now) {
+        if (now - s_lastSelfDress < 2000) return;
+        s_lastSelfDress = now;
+        try {
+            var changer = GetChanger(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
+            if (changer == null) return;
+            int want = MyCharacter();
+            int have = (int)changer.SurvivorType;
+            if (s_playAsPartner && have != want) {
+                changer.change((app.ropeway.SurvivorDefine.SurvivorType)want, changer.CurrentCostume);
+                s_charStatus = $"Dressed you as {CharName(want)}";
+                API.LogInfo("[CoopNet] " + s_charStatus);
+            }
+            s_appearanceType = (int)changer.SurvivorType;
+            s_appearanceCostume = (int)changer.CurrentCostume;
+        } catch (Exception e) {
+            s_charStatus = "Self dress failed: " + e.Message;
+        }
+    }
+
+    // Partner's body wears whatever the partner says they look like.
+    static void KeepGhostDressed() {
+        if (s_ghost == null || s_remoteAppearanceType < 0) return;
+        int key = s_remoteAppearanceType * 100 + s_remoteAppearanceCostume;
+        if (key == s_dressedGhostAs) return;
+        try {
+            var changer = GetChanger(s_ghost);
+            if (changer == null) return;
+            changer.change((app.ropeway.SurvivorDefine.SurvivorType)s_remoteAppearanceType,
+                           (app.ropeway.SurvivorDefine.Costume)Math.Max(0, s_remoteAppearanceCostume));
+            s_dressedGhostAs = key;
+            s_ghostStatus = $"Body dressed as {CharName(s_remoteAppearanceType)} (costume {s_remoteAppearanceCostume})";
+            API.LogInfo("[CoopNet] " + s_ghostStatus);
+        } catch (Exception e) {
+            s_dressedGhostAs = key; // don't retry every frame
+            s_ghostStatus = "Body dress failed: " + e.Message;
+        }
+    }
+
+    // If I play the partner and pick up the campaign lead's gun, swap it for my counterpart.
+    static bool ConvertFoundGun(app.ropeway.survivor.Inventory inv, int found) {
+        if (!s_playAsPartner || s_role == Role.None) return false;
+        int me = MyCharacter();
+        if (!IsCharactersGun(found, 1 - me)) return false;
+        int mine = Counterpart(found);
+        if (mine < 0 || HasWeapon(inv, mine)) return false;
+        var slot = inv.getSlot((app.ropeway.EquipmentDefine.WeaponType)found, null);
+        int loaded = slot?.Number ?? 0;
+        if (slot == null || !inv.removeSlot(slot.Index)) return false;
+        s_weaponsFromPartner.Add(mine); // so the scan doesn't treat the swap as a second find
+        AddWeapon(mine, BulletItemForWeapon(mine), 0);
+        ConvertAmmo(BulletItemForWeapon(found), loaded, inv);
+        Toast($"{WeaponName(found)} is {CharName(1 - me)}'s gun; you got {WeaponName(mine)}");
+        return true;
+    }
+
+    // ---------------- ammo conversion ----------------
+    // Ammo for the other lead's guns that I pick up becomes ammo for my counterpart guns.
+    static bool s_convertAmmo = true;
+    static readonly Dictionary<int, int> s_ammoCounts = new();
+    static readonly Dictionary<int, int> s_expectedAmmo = new(); // gifts I'm about to receive, not pickups
+    static long s_lastAmmoScan;
+
+    static void ConvertAmmo(int fromItem, int amount, app.ropeway.survivor.Inventory inv) {
+        if (amount <= 0 || fromItem == 0) return;
+        foreach (var p in s_gunPairs) {
+            int leonAmmo = BulletItemForWeapon(p.leon), claireAmmo = BulletItemForWeapon(p.claire);
+            if (leonAmmo == 0 || claireAmmo == 0 || leonAmmo == claireAmmo) continue;
+            int to; float ratio;
+            if (fromItem == leonAmmo) { to = claireAmmo; ratio = p.ratio; }
+            else if (fromItem == claireAmmo) { to = leonAmmo; ratio = 1f / p.ratio; }
+            else continue;
+            int give = Math.Max(1, (int)MathF.Round(amount * ratio));
+            int got = AddItem(to, give);
+            Toast($"Converted {amount} {(app.ropeway.gamemastering.Item.ID)fromItem} into {got} {(app.ropeway.gamemastering.Item.ID)to}");
+            return;
+        }
+    }
+
+    static void ScanAmmoPickups(long now) {
+        if (!s_playAsPartner || !s_convertAmmo || s_role == Role.None) { s_ammoCounts.Clear(); return; }
+        if (now - s_lastAmmoScan < 500) return;
+        s_lastAmmoScan = now;
+        var inv = GetInventory();
+        if (inv == null) { s_ammoCounts.Clear(); return; }
+        int other = 1 - MyCharacter();
+        foreach (var p in s_gunPairs) {
+            int foreignGun = other == Leon ? p.leon : p.claire;
+            int myGun = other == Leon ? p.claire : p.leon;
+            int foreign = BulletItemForWeapon(foreignGun);
+            if (foreign == 0 || foreign == BulletItemForWeapon(myGun)) continue; // shared ammo: nothing to convert
+            int count = CountItem(inv, foreign);
+            if (s_ammoCounts.TryGetValue(foreign, out int last) && count > last) {
+                int picked = count - last;
+                if (s_expectedAmmo.TryGetValue(foreign, out int gift)) { int g = Math.Min(gift, picked); picked -= g; s_expectedAmmo[foreign] = gift - g; }
+                if (picked > 0) {
+                    inv.reduceSlot((app.ropeway.gamemastering.Item.ID)foreign, picked);
+                    ConvertAmmo(foreign, picked, inv);
+                    count = CountItem(inv, foreign);
+                }
+            }
+            s_ammoCounts[foreign] = count;
+        }
+    }
+
+    static void DrawCharacterUI() {
+        if (!ImGui.TreeNode("Characters (step 6)")) return;
+        int scen = ScenarioCharacter();
+        ImGui.Text($"Campaign: {CharName(scen)}.  You play: {CharName(MyCharacter())}.  Partner looks like: {CharName(s_remoteAppearanceType)}");
+        ImGui.Checkbox("I play the partner character (on automatically when you Join)", ref s_playAsPartner);
+        ImGui.Checkbox("Convert the other lead's ammo I pick up into mine", ref s_convertAmmo);
+        if (s_charStatus.Length > 0) ImGui.Text(s_charStatus);
+        ImGui.Text("Counterpart guns:");
+        foreach (var p in s_gunPairs) ImGui.BulletText($"{p.label}  ammo x{p.ratio}");
+        ImGui.TreePop();
+    }
+
+    static void UpdateCharacters(long now) {
+        KeepSelfDressed(now);
+        KeepGhostDressed();
+        ScanAmmoPickups(now);
     }
 }
