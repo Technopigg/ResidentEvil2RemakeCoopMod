@@ -4,6 +4,10 @@
 //   dotnet run --project FakePeer                 -> join a game hosting on 127.0.0.1:39500
 //   dotnet run --project FakePeer -- join 1.2.3.4 39500
 //   dotnet run --project FakePeer -- host 39500   -> host, then press Join in the game
+//   add "circle" at the end to walk in a circle instead of following you
+//
+// Default: the fake player copies you 1 second late, 2 m to the side, animation included,
+// so its walk cycle matches its movement. "circle" mode moves it on its own.
 //
 // The fake player walks in a 3 m circle around the game's player (or a fixed point until it knows where you are).
 // It echoes the game's own animation back, so the body copies whatever your character is doing.
@@ -31,11 +35,16 @@ static class FakePeer {
     static bool rHas;
     static uint rSeq;
     static int packetsIn;
+    static readonly System.Collections.Generic.Queue<(long t, float x, float y, float z, float yaw, byte[] anim)> history = new();
+    static readonly object histLock = new();
+    static float ryaw;
     static byte[] echoAnim = new byte[] { 0 }; // game's animation layers, sent back so the body copies you
 
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "join";
         bool host = mode == "host";
+        bool circle = Array.Exists(args, a => a.Equals("circle", StringComparison.OrdinalIgnoreCase));
+        if (circle) args = Array.FindAll(args, a => !a.Equals("circle", StringComparison.OrdinalIgnoreCase));
         isHost = host;
         int port = 39500;
         string ip = "127.0.0.1";
@@ -66,12 +75,25 @@ static class FakePeer {
             lock (peerLock) to = peer;
 
             if (to != null) {
-                // walk in a circle
-                double t = now / 1000.0;
-                float ox = rHas ? rx : -30f, oy = rHas ? ry : 0f, oz = rHas ? rz : -10f;
-                float x = ox + 3f * (float)Math.Cos(t * 0.8), y = oy, z = oz + 3f * (float)Math.Sin(t * 0.8);
-                float yaw = (float)Math.Atan2(-Math.Sin(t * 0.8), Math.Cos(t * 0.8)); // face along the circle (+Z forward)
-                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(echoAnim); });
+                float x, y, z, yaw;
+                byte[] anim;
+                if (circle || !rHas) {
+                    double t = now / 1000.0;
+                    float ox = rHas ? rx : -30f, oy = rHas ? ry : 0f, oz = rHas ? rz : -10f;
+                    x = ox + 3f * (float)Math.Cos(t * 0.8); y = oy; z = oz + 3f * (float)Math.Sin(t * 0.8);
+                    yaw = (float)Math.Atan2(-Math.Sin(t * 0.8), Math.Cos(t * 0.8));
+                    anim = echoAnim;
+                } else {
+                    // replay where you were 1 s ago, shifted 2 m to your right
+                    (long t, float x, float y, float z, float yaw, byte[] anim) h;
+                    lock (histLock) {
+                        while (history.Count > 1 && now - history.Peek().t > 1000) history.Dequeue();
+                        h = history.Count > 0 ? history.Peek() : (now, rx, ry, rz, ryaw, echoAnim);
+                    }
+                    x = h.x + 2f * (float)Math.Cos(h.yaw); y = h.y; z = h.z - 2f * (float)Math.Sin(h.yaw);
+                    yaw = h.yaw; anim = h.anim;
+                }
+                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); });
 
                 if (now - lastPing >= 1000) {
                     lastPing = now;
@@ -153,12 +175,13 @@ static class FakePeer {
                         rSeq = s;
                         rHas = r.ReadBoolean();
                         rx = r.ReadSingle(); ry = r.ReadSingle(); rz = r.ReadSingle();
-                        r.ReadSingle(); // yaw
+                        ryaw = r.ReadSingle();
                         int nl = Math.Min((int)r.ReadByte(), 4);
                         var anim = new byte[1 + nl * 16];
                         anim[0] = (byte)nl;
                         r.Read(anim, 1, nl * 16);
                         echoAnim = anim;
+                        lock (histLock) history.Enqueue((clock.ElapsedMilliseconds, rx, ry, rz, ryaw, anim));
                         break;
                     }
                     case MsgBye:

@@ -48,5 +48,13 @@ Network protocol is now version 2 (adds facing), so rebuild FakePeer too.
   so they show as a floating flashlight. Fixed going forward: every spawned body is tracked and removed by
   "Remove body", on a new spawn, and when the plugin unloads. Orphans from older builds disappear on an area
   change or game restart.
-- The body slides with no walk animation yet (next step).
+- **Extra Leon copying your every move** (seen 2026-12-13): a PLAYER PL0000 body spawned by an older build. Player
+  copies read your controller. Use "Find stray survivors" to list and remove leftovers, or restart the game.
+- A Player-prefab body may also react to your controller. "Body components" lets you switch parts off to find which.
+- One animation layer uses a motion bank the spawned body lacks; the menu shows its id.
 - The P2 marker uses a column-major camera matrix, verified on the Game Pass build.
+
+## Step 4c: animation
+State packets carry up to 4 motion layers; the body plays the same motion and frame.
+FakePeer now defaults to **follow** mode: it replays you 1 s late and 2 m to your right, animation included,
+so the walk cycle matches its movement. Add `circle` to the command for the old circling test.

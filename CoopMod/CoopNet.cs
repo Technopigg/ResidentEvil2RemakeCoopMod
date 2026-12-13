@@ -195,6 +195,20 @@ public class CoopNet {
     static volatile bool s_forceVisibleRequested;
     static string s_ghostInfo = "";
     static int s_dressFrames;             // >0 while we wait to dress a fresh body
+
+    // Stray survivors: bodies left by older builds (they were never tracked) or anything else that
+    // has a costume changer and isn't the real player. Listed so you can remove them by hand.
+    static readonly List<via.GameObject> s_strays = new();
+    static readonly List<string> s_strayLabels = new();
+    static volatile bool s_strayScanRequested;
+    static volatile int s_strayRemoveRequest = -1;
+
+    // Body components with on/off switches, to find which ones make a Player copy react to your controller.
+    static readonly List<via.Behavior> s_ghostBehaviors = new();
+    static readonly List<string> s_ghostBehaviorNames = new();
+    static bool[] s_ghostBehaviorOn = Array.Empty<bool>();
+    static volatile int s_toggleRequest = -1;
+    static uint s_missingBank;
     static readonly List<string> s_prefabLabels = new();
     static volatile bool s_scanRequested, s_despawnRequested;
     static volatile int s_spawnRequest = -1;
@@ -221,6 +235,11 @@ public class CoopNet {
         int li = s_loadRequest;
         if (li >= 0) { s_loadRequest = -1; LoadPrefab(li); }
         if (s_forceVisibleRequested) { s_forceVisibleRequested = false; ForceVisible(); }
+        if (s_strayScanRequested) { s_strayScanRequested = false; ScanStrays(); }
+        int sr = s_strayRemoveRequest;
+        if (sr >= 0) { s_strayRemoveRequest = -1; RemoveStray(sr); }
+        int tr = s_toggleRequest;
+        if (tr >= 0) { s_toggleRequest = -1; ToggleBehavior(tr); }
         if (s_dressFrames > 0 && s_ghost != null) { s_dressFrames--; if (TryDressGhost()) s_dressFrames = 0; }
         if (s_ghost != null && (s_clock.ElapsedMilliseconds % 500) < 20) DescribeGhost();
     }
@@ -266,7 +285,7 @@ public class CoopNet {
             if (s_ghost != null) { s_ghost.Name = "CoopGhost"; s_spawned.Add(s_ghost); }
             s_ghostStatus = s_ghost != null ? $"Spawned: {s_prefabLabels[idx]}" : "instantiate returned null";
             API.LogInfo("[CoopNet] " + s_ghostStatus);
-            if (s_ghost != null) { s_dressFrames = 120; DescribeGhost(); API.LogInfo("[CoopNet] body: " + s_ghostInfo.Replace("\n", " | ")); }
+            if (s_ghost != null) { s_dressFrames = 120; ListGhostBehaviors(); DescribeGhost(); API.LogInfo("[CoopNet] body: " + s_ghostInfo.Replace("\n", " | ")); }
         } catch (Exception e) {
             s_ghost = null;
             s_ghostStatus = "Spawn failed: " + e.Message;
@@ -351,7 +370,6 @@ public class CoopNet {
         Try("DrawSelf", () => go.DrawSelf.ToString());
         Try("UpdateSelf", () => go.UpdateSelf.ToString());
         Try("Pos", () => { var p = go.Transform.Position; return $"({p.x:F2}, {p.y:F2}, {p.z:F2})"; });
-        Try("Children", () => { int k = 0; foreach (var c in go.Transform.Children) k++; return k.ToString(); });
         Try("Costume changer", () => GetChanger(go) != null ? "yes" : "no");
         Try("Body mesh", () => GetChanger(go)?.BodyObject != null ? "yes" : "no");
         sb.Append("\nComponents:");
@@ -367,6 +385,74 @@ public class CoopNet {
         s_ghostInfo = sb.ToString();
     }
 
+    static _System.Type s_behaviorType;
+
+    static void ScanStrays() {
+        s_strays.Clear(); s_strayLabels.Clear();
+        try {
+            var me = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            s_changerType ??= app.ropeway.survivor.SurvivorCostumeChanger.REFType.GetRuntimeType().As<_System.Type>();
+            var found = via.SceneManager.CurrentScene.findComponents(s_changerType);
+            foreach (var c in found) {
+                var go = c?.GameObject;
+                if (go == null || go.Equals(me)) continue;
+                bool mine = s_ghost != null && go.Equals(s_ghost);
+                var p = go.Transform.Position;
+                float dx = p.x - s_localX, dz = p.z - s_localZ;
+                s_strays.Add(go);
+                s_strayLabels.Add($"{go.Name}{(mine ? " (current body)" : "")}  {MathF.Sqrt(dx * dx + dz * dz):F1} m away");
+            }
+            s_ghostStatus = $"Found {s_strays.Count} other survivor objects";
+        } catch (Exception e) {
+            s_ghostStatus = "Stray scan failed: " + e.Message;
+        }
+        API.LogInfo("[CoopNet] " + s_ghostStatus + ": " + string.Join(" | ", s_strayLabels));
+    }
+
+    static void RemoveStray(int i) {
+        if (i >= s_strays.Count) return;
+        try {
+            var go = s_strays[i];
+            if (s_ghost != null && go.Equals(s_ghost)) { DespawnGhost(); }
+            else via.GameObject.destroy(go);
+            s_ghostStatus = "Removed " + s_strayLabels[i];
+        } catch (Exception e) {
+            s_ghostStatus = "Remove failed: " + e.Message;
+        }
+        ScanStrays();
+    }
+
+    static void ListGhostBehaviors() {
+        s_ghostBehaviors.Clear(); s_ghostBehaviorNames.Clear();
+        try {
+            s_behaviorType ??= via.Behavior.REFType.GetRuntimeType().As<_System.Type>();
+            foreach (var c in s_ghost.Components) {
+                if (c == null) continue;
+                var io = c as IObject;
+                var td = io?.GetTypeDefinition();
+                if (td == null || !td.IsDerivedFrom(via.Behavior.REFType)) continue;
+                s_ghostBehaviors.Add(io.As<via.Behavior>());
+                s_ghostBehaviorNames.Add(td.FullName);
+            }
+            s_ghostBehaviorOn = new bool[s_ghostBehaviors.Count];
+            for (int i = 0; i < s_ghostBehaviors.Count; i++) s_ghostBehaviorOn[i] = s_ghostBehaviors[i].Enabled;
+        } catch (Exception e) {
+            s_ghostStatus = "Listing components failed: " + e.Message;
+        }
+    }
+
+    static void ToggleBehavior(int i) {
+        if (i >= s_ghostBehaviors.Count) return;
+        try {
+            bool on = !s_ghostBehaviors[i].Enabled;
+            s_ghostBehaviors[i].Enabled = on;
+            s_ghostBehaviorOn[i] = on;
+            API.LogInfo($"[CoopNet] body component {s_ghostBehaviorNames[i]} -> {(on ? "on" : "off")}");
+        } catch (Exception e) {
+            s_ghostStatus = "Toggle failed: " + e.Message;
+        }
+    }
+
     // Destroys every body this plugin spawned, not only the current one. Earlier versions only
     // removed the last body, which left orphans such as a floating flashlight from test spawns.
     static void DespawnGhost() {
@@ -374,6 +460,7 @@ public class CoopNet {
             try { via.GameObject.destroy(go); } catch { }
         }
         s_spawned.Clear();
+        s_ghostBehaviors.Clear(); s_ghostBehaviorNames.Clear(); s_ghostBehaviorOn = Array.Empty<bool>();
         s_ghost = null;
         s_ghostInfo = "";
         s_ghostStatus = "Body removed";
@@ -440,7 +527,7 @@ public class CoopNet {
             var layer = motion.getLayer((uint)i);
             if (layer == null) continue;
             if (layer.MotionBankID != want.Bank || layer.MotionID != want.Motion) {
-                if (motion.findMotionBank(want.Bank) == null) { missing++; continue; }
+                if (motion.findMotionBank(want.Bank) == null) { missing++; s_missingBank = want.Bank; continue; }
                 layer.changeMotion(want.Bank, want.Motion, want.Frame);
             } else if (MathF.Abs(layer.Frame - want.Frame) > 6f) {
                 layer.Frame = want.Frame; // resync when more than 6 frames off
@@ -448,7 +535,7 @@ public class CoopNet {
             layer.Speed = want.Speed;
             applied++;
         }
-        s_animStatus = $"Anim: {applied}/{n} layers synced" + (missing > 0 ? $", {missing} need a bank this body lacks" : "")
+        s_animStatus = $"Anim: {applied}/{n} layers synced" + (missing > 0 ? $", {missing} need bank {s_missingBank} which this body lacks" : "")
                      + $"  (body has {ghostLayers} layers)";
     }
 
@@ -511,6 +598,19 @@ public class CoopNet {
         if (s_localLayerCount > 0) {
             var l0 = s_localLayers[0];
             ImGui.Text($"My layer 0: bank {l0.Bank} motion {l0.Motion} frame {l0.Frame:F0}");
+        }
+        if (ImGui.Button("Find stray survivors")) s_strayScanRequested = true;
+        for (int i = 0; i < s_strayLabels.Count; i++) {
+            if (ImGui.Button($"Remove##stray{i}")) s_strayRemoveRequest = i;
+            ImGui.SameLine();
+            ImGui.Text(s_strayLabels[i]);
+        }
+        if (s_ghostBehaviorNames.Count > 0 && ImGui.TreeNode("Body components (untick to switch off)")) {
+            for (int i = 0; i < s_ghostBehaviorNames.Count; i++) {
+                bool on = s_ghostBehaviorOn[i];
+                if (ImGui.Checkbox($"{s_ghostBehaviorNames[i]}##bc{i}", ref on)) s_toggleRequest = i;
+            }
+            ImGui.TreePop();
         }
         ImGui.Text(s_ghostStatus);
         if (s_ghostInfo.Length > 0) ImGui.TextWrapped(s_ghostInfo);
