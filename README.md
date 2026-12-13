@@ -30,3 +30,8 @@ Both sides then show ping, packet counts and the other player's position 20 time
 3. The game's menu should show "Guest connected", a ping of about 1 ms, and "Them" moving in a circle.
    FakePeer's console prints your in-game position once a second.
 To test the game's Join side instead: `dotnet run --project FakePeer -- host`, then press **Join** with IP 127.0.0.1.
+
+## Step 4a: P2 marker
+While connected, the other player is drawn over the game as a cyan dot labelled "P2" with the distance.
+If the dot is clearly in the wrong place, tick "Marker: other matrix order" in the Co-op Net menu.
+FakePeer circles 3 m around you, so the dot should orbit your character.

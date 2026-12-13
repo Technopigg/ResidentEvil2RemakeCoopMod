@@ -1,7 +1,8 @@
 // CoopNet.cs - step 3 of the RE2 co-op mod: the network link.
 // One PC hosts, the other joins by IP. They exchange a hello, measure ping, and send
-// each other's player position 20 times a second. Nothing is drawn in the world yet:
-// the remote position is shown in the REFramework menu (Insert) under "Co-op Net".
+// each other's player position 20 times a second. The other player is drawn as a marker
+// over the game (step 4a); a real body comes next. Settings and stats are in the
+// REFramework menu (Insert) under "REFramework.NET Script Generated UI" > "Co-op Net".
 //
 // Pure System.Net.Sockets UDP, no extra DLLs, so it works as a single runtime-compiled file.
 // Use a ZeroTier or Tailscale IP for "Host IP" when playing over the internet.
@@ -53,6 +54,16 @@ public class CoopNet {
     static float s_localX, s_localY, s_localZ;
     static bool s_localHasPlayer;
 
+    // --- marker (step 4a) ---
+    const float MarkerHeight = 1.7f;      // draw at head height above the feet position
+    static bool s_showMarker = true;
+    static bool s_columnMajor;            // flip if the marker appears in the wrong place
+    static float s_smX, s_smY, s_smZ;     // smoothed remote position
+    static bool s_smValid;
+    static long s_lastUpdateMs;
+    static bool s_markerOnScreen;
+    static float s_markerNdcX, s_markerNdcY, s_markerDist;
+
     [PluginEntryPoint]
     public static void Main() => API.LogInfo("[CoopNet] loaded");
 
@@ -67,9 +78,10 @@ public class CoopNet {
     [Callback(typeof(UpdateBehavior), CallbackType.Post)]
     public static void OnUpdate() {
         ReadLocalPlayer();
+        long now = s_clock.ElapsedMilliseconds;
+        SmoothRemote(now);
         if (s_role == Role.None) return;
 
-        long now = s_clock.ElapsedMilliseconds;
         IPEndPoint peer;
         lock (s_lock) peer = s_peer;
         if (peer == null) return;
@@ -86,6 +98,71 @@ public class CoopNet {
         if (s_lastHeardMs >= 0 && now - s_lastHeardMs > TimeoutMs) {
             s_status = "Peer timed out";
         }
+    }
+
+    // Packets arrive 20 times a second; ease toward the latest so the marker glides.
+    static void SmoothRemote(long now) {
+        float dt = Math.Clamp((now - s_lastUpdateMs) / 1000f, 0f, 0.25f);
+        s_lastUpdateMs = now;
+        if (!s_remoteHasPlayer) { s_smValid = false; return; }
+        float tx = s_remoteX, ty = s_remoteY, tz = s_remoteZ;
+        float dx = tx - s_smX, dy = ty - s_smY, dz = tz - s_smZ;
+        if (!s_smValid || dx * dx + dy * dy + dz * dz > 25f) { // first sample or a jump over 5 m: snap
+            s_smX = tx; s_smY = ty; s_smZ = tz; s_smValid = true; return;
+        }
+        float a = 1f - MathF.Exp(-dt * 15f);
+        s_smX += dx * a; s_smY += dy * a; s_smZ += dz * a;
+    }
+
+    // Project the remote player into screen space on the game thread, after the camera has moved.
+    [Callback(typeof(BeginRendering), CallbackType.Pre)]
+    public static void OnBeginRendering() {
+        s_markerOnScreen = false;
+        if (!s_showMarker || !s_smValid) return;
+        try {
+            var cam = via.SceneManager.MainView?.PrimaryCamera;
+            if (cam == null) return;
+            var m = cam.ViewProjMatrix;
+            float x = s_smX, y = s_smY + MarkerHeight, z = s_smZ;
+            float cx, cy, cw;
+            if (!s_columnMajor) { // row vector * matrix (DirectX style, translation in row 3)
+                cx = x * m.m00 + y * m.m10 + z * m.m20 + m.m30;
+                cy = x * m.m01 + y * m.m11 + z * m.m21 + m.m31;
+                cw = x * m.m03 + y * m.m13 + z * m.m23 + m.m33;
+            } else {              // matrix * column vector
+                cx = m.m00 * x + m.m01 * y + m.m02 * z + m.m03;
+                cy = m.m10 * x + m.m11 * y + m.m12 * z + m.m13;
+                cw = m.m30 * x + m.m31 * y + m.m32 * z + m.m33;
+            }
+            if (cw <= 0.001f) return; // behind the camera
+            s_markerNdcX = cx / cw;
+            s_markerNdcY = cy / cw;
+            if (MathF.Abs(s_markerNdcX) > 1.2f || MathF.Abs(s_markerNdcY) > 1.2f) return;
+            if (s_localHasPlayer) {
+                float dx = s_smX - s_localX, dy = s_smY - s_localY, dz = s_smZ - s_localZ;
+                s_markerDist = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+            } else s_markerDist = -1;
+            s_markerOnScreen = true;
+        } catch {
+            s_markerOnScreen = false;
+        }
+    }
+
+    // Draw the marker on top of the game every frame, menu open or not.
+    [Callback(typeof(ImGuiRender), CallbackType.Pre)]
+    public static void OnImGuiRender() {
+        if (!s_markerOnScreen) return;
+        var size = ImGui.GetIO().DisplaySize;
+        var p = new System.Numerics.Vector2((s_markerNdcX + 1f) * 0.5f * size.X, (1f - s_markerNdcY) * 0.5f * size.Y);
+        float r = s_markerDist > 0 ? Math.Clamp(60f / s_markerDist, 4f, 14f) : 8f;
+        var dl = ImGui.GetBackgroundDrawList();
+        uint fill = ImGui.GetColorU32(new System.Numerics.Vector4(0.2f, 0.9f, 1f, 0.85f));
+        uint ring = ImGui.GetColorU32(new System.Numerics.Vector4(0f, 0f, 0f, 0.9f));
+        uint text = ImGui.GetColorU32(new System.Numerics.Vector4(1f, 1f, 1f, 1f));
+        dl.AddCircleFilled(p, r, fill);
+        dl.AddCircle(p, r, ring, 0, 2f);
+        string label = s_markerDist > 0 ? $"P2  {s_markerDist:F1} m" : "P2";
+        dl.AddText(new System.Numerics.Vector2(p.X + r + 4f, p.Y - 7f), text, label);
     }
 
     static void ReadLocalPlayer() {
@@ -125,6 +202,10 @@ public class CoopNet {
             float dx = s_remoteX - s_localX, dy = s_remoteY - s_localY, dz = s_remoteZ - s_localZ;
             ImGui.Text($"Distance: {MathF.Sqrt(dx * dx + dy * dy + dz * dz):F1} m");
         }
+        ImGui.Separator();
+        ImGui.Checkbox("Show P2 marker", ref s_showMarker);
+        ImGui.Checkbox("Marker: other matrix order (try if it's in the wrong place)", ref s_columnMajor);
+        ImGui.Text(s_markerOnScreen ? "Marker: on screen" : "Marker: off screen / behind you");
     }
 
     // ---------------- connection ----------------

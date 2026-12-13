@@ -5,7 +5,7 @@
 //   dotnet run --project FakePeer -- join 1.2.3.4 39500
 //   dotnet run --project FakePeer -- host 39500   -> host, then press Join in the game
 //
-// The fake player walks in a 3 m circle around a fixed point so you can see positions change.
+// The fake player walks in a 3 m circle around the game's player (or a fixed point until it knows where you are).
 
 using System;
 using System.Diagnostics;
@@ -66,8 +66,9 @@ static class FakePeer {
             if (to != null) {
                 // walk in a circle
                 double t = now / 1000.0;
-                float x = -30f + 3f * (float)Math.Cos(t * 0.8), z = -10f + 3f * (float)Math.Sin(t * 0.8);
-                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(0f); w.Write(z); });
+                float ox = rHas ? rx : -30f, oy = rHas ? ry : 0f, oz = rHas ? rz : -10f;
+                float x = ox + 3f * (float)Math.Cos(t * 0.8), y = oy, z = oz + 3f * (float)Math.Sin(t * 0.8);
+                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); });
 
                 if (now - lastPing >= 1000) {
                     lastPing = now;
@@ -79,7 +80,7 @@ static class FakePeer {
                     lastPrint = now;
                     string game = rHas ? $"({rx:F2}, {ry:F2}, {rz:F2})" : "no player";
                     string ping = pingMs >= 0 ? $"{pingMs:F1} ms" : "-";
-                    Console.WriteLine($"[{(connected ? "connected" : "waiting  ")}] ping {ping,-8} in {packetsIn,-6} game player {game}   me ({x:F2}, 0.00, {z:F2})");
+                    Console.WriteLine($"[{(connected ? "connected" : "waiting  ")}] ping {ping,-8} in {packetsIn,-6} game player {game}   me ({x:F2}, {y:F2}, {z:F2})");
                 }
             } else if (now - lastPrint >= 2000) {
                 lastPrint = now;
