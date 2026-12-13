@@ -5,6 +5,8 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CoopMod", "CoopMod\CoopMod.csproj", "{6F1B5C2E-3A47-4E8B-9D2A-1C7E5B9F0A11}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FakePeer", "FakePeer\FakePeer.csproj", "{2C8E4A1D-7B35-4F09-A6E2-8D41F3C5B722}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -15,5 +17,9 @@ Global
 		{6F1B5C2E-3A47-4E8B-9D2A-1C7E5B9F0A11}.Debug|x64.Build.0 = Debug|x64
 		{6F1B5C2E-3A47-4E8B-9D2A-1C7E5B9F0A11}.Release|x64.ActiveCfg = Release|x64
 		{6F1B5C2E-3A47-4E8B-9D2A-1C7E5B9F0A11}.Release|x64.Build.0 = Release|x64
+		{2C8E4A1D-7B35-4F09-A6E2-8D41F3C5B722}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{2C8E4A1D-7B35-4F09-A6E2-8D41F3C5B722}.Debug|x64.Build.0 = Debug|Any CPU
+		{2C8E4A1D-7B35-4F09-A6E2-8D41F3C5B722}.Release|x64.ActiveCfg = Release|Any CPU
+		{2C8E4A1D-7B35-4F09-A6E2-8D41F3C5B722}.Release|x64.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

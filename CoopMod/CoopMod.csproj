@@ -47,7 +47,8 @@
   <!-- After a build, copy each plugin .cs into the game so REFramework reloads it. -->
   <Target Name="CopyPluginSource" AfterTargets="Build" Condition="Exists('$(PluginsDir)')">
     <MakeDir Directories="$(PluginsDir)\source" />
-    <Copy SourceFiles="@(Compile)" DestinationFolder="$(PluginsDir)\source" SkipUnchangedFiles="true" />
+    <ItemGroup><PluginSource Include="$(MSBuildProjectDirectory)\*.cs" /></ItemGroup>
+    <Copy SourceFiles="@(PluginSource)" DestinationFolder="$(PluginsDir)\source" SkipUnchangedFiles="true" />
     <Message Importance="high" Text="Copied plugin source to $(PluginsDir)\source" />
   </Target>
 </Project>

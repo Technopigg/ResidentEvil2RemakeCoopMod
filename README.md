@@ -22,3 +22,11 @@ UDP link between the two PCs (no extra DLLs). In the REFramework menu, "Co-op Ne
 - Host: press **Host**. Windows Firewall must allow inbound UDP on the port (default 39500) for re2.exe.
 - Guest: type the host's IP (their ZeroTier/Tailscale IP over the internet, or 127.0.0.1 to test alone) and press **Join**.
 Both sides then show ping, packet counts and the other player's position 20 times a second.
+
+### Testing alone with FakePeer
+`FakePeer` is a console app in the solution that pretends to be the other player.
+1. In the game, open the Insert menu and press **Host** under "Co-op Net".
+2. In Rider, run the FakePeer configuration (or `dotnet run --project FakePeer`).
+3. The game's menu should show "Guest connected", a ping of about 1 ms, and "Them" moving in a circle.
+   FakePeer's console prints your in-game position once a second.
+To test the game's Join side instead: `dotnet run --project FakePeer -- host`, then press **Join** with IP 127.0.0.1.
