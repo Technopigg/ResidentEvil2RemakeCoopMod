@@ -35,3 +35,9 @@ To test the game's Join side instead: `dotnet run --project FakePeer -- host`, t
 While connected, the other player is drawn over the game as a cyan dot labelled "P2" with the distance.
 If the dot is clearly in the wrong place, tick "Marker: other matrix order" in the Co-op Net menu.
 FakePeer circles 3 m around you, so the dot should orbit your character.
+
+## Step 4b: body test
+"Body test" in Co-op Net lists the survivor prefabs the game has loaded (Player, Npc and Actor versions of Leon, Claire and others).
+Press **Spawn** on one to create it as the other player's body; it is pinned to the network position and facing every frame.
+Try the Actor and Npc entries first, since a Player copy may react to your controller. Report which one behaves best.
+Network protocol is now version 2 (adds facing), so rebuild FakePeer too.

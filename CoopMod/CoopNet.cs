@@ -8,6 +8,7 @@
 // Use a ZeroTier or Tailscale IP for "Host IP" when playing over the internet.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -19,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 1;
+    const int ProtocolVersion = 2; // 2: state carries yaw
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -41,7 +42,7 @@ public class CoopNet {
     static string s_status = "Not connected";
 
     // --- data from the peer ---
-    static float s_remoteX, s_remoteY, s_remoteZ;
+    static float s_remoteX, s_remoteY, s_remoteZ, s_remoteYaw;
     static bool s_remoteHasPlayer;
     static uint s_remoteSeq;
     static double s_pingMs = -1;
@@ -51,14 +52,15 @@ public class CoopNet {
     static readonly Stopwatch s_clock = Stopwatch.StartNew();
     static long s_lastSendMs, s_lastPingMs;
     static uint s_sendSeq, s_pingSeq;
-    static float s_localX, s_localY, s_localZ;
+    static float s_localX, s_localY, s_localZ, s_localYaw;
     static bool s_localHasPlayer;
 
     // --- marker (step 4a) ---
     const float MarkerHeight = 1.7f;      // draw at head height above the feet position
     static bool s_showMarker = true;
-    static bool s_columnMajor;            // flip if the marker appears in the wrong place
+    static bool s_columnMajor = true;     // verified in game 2026-12-13; untick if the marker is misplaced
     static float s_smX, s_smY, s_smZ;     // smoothed remote position
+    static float s_smYaw;                 // smoothed remote facing (radians)
     static bool s_smValid;
     static long s_lastUpdateMs;
     static bool s_markerOnScreen;
@@ -108,10 +110,12 @@ public class CoopNet {
         float tx = s_remoteX, ty = s_remoteY, tz = s_remoteZ;
         float dx = tx - s_smX, dy = ty - s_smY, dz = tz - s_smZ;
         if (!s_smValid || dx * dx + dy * dy + dz * dz > 25f) { // first sample or a jump over 5 m: snap
-            s_smX = tx; s_smY = ty; s_smZ = tz; s_smValid = true; return;
+            s_smX = tx; s_smY = ty; s_smZ = tz; s_smYaw = s_remoteYaw; s_smValid = true; return;
         }
         float a = 1f - MathF.Exp(-dt * 15f);
         s_smX += dx * a; s_smY += dy * a; s_smZ += dz * a;
+        float dyaw = MathF.IEEERemainder(s_remoteYaw - s_smYaw, MathF.Tau); // shortest way round
+        s_smYaw += dyaw * a;
     }
 
     // Project the remote player into screen space on the game thread, after the camera has moved.
@@ -165,12 +169,113 @@ public class CoopNet {
         dl.AddText(new System.Numerics.Vector2(p.X + r + 4f, p.Y - 7f), text, label);
     }
 
+    // ---------------- ghost body (step 4b) ----------------
+    // The game keeps prefabs for each survivor (Leon, Claire, ...) in SurvivorManager, in three
+    // roles: Player (controllable), Npc (AI partner) and Actor (cutscene puppet). We list them,
+    // spawn one as the other player's body, and pin it to the network position every frame.
+    // Which role makes the best ghost is what this step finds out.
+
+    static readonly List<via.Prefab> s_prefabs = new();
+    static readonly List<string> s_prefabLabels = new();
+    static volatile bool s_scanRequested, s_despawnRequested;
+    static volatile int s_spawnRequest = -1;
+    static via.GameObject s_ghost;
+    static string s_ghostStatus = "No body spawned";
+
+    // via.vec3 is a proxy interface, so build a fresh value from Zero * 0 (never modify Zero itself).
+    static via.vec3 Vec(float x, float y, float z) {
+        var v = via.vec3.Zero * 0f;
+        v.x = x; v.y = y; v.z = z;
+        return v;
+    }
+
+    static float YawFromQuat(float x, float y, float z, float w) =>
+        MathF.Atan2(2f * (w * y + x * z), 1f - 2f * (x * x + y * y));
+
+    // Requests from the menu are carried out here, on the game thread.
+    static void ProcessGhostRequests() {
+        if (s_scanRequested) { s_scanRequested = false; ScanPrefabs(); }
+        if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); }
+        int idx = s_spawnRequest;
+        if (idx >= 0) { s_spawnRequest = -1; SpawnGhost(idx); }
+    }
+
+    static void ScanPrefabs() {
+        s_prefabs.Clear();
+        s_prefabLabels.Clear();
+        try {
+            var sm = API.GetManagedSingletonT<app.ropeway.SurvivorManager>();
+            if (sm == null) { s_ghostStatus = "SurvivorManager not found"; return; }
+            var list = sm.PrefabInfoList;
+            int n = list.Count;
+            for (int i = 0; i < n; i++) {
+                var info = list[i];
+                if (info == null) continue;
+                var prefab = info.Prefab;
+                string path = prefab?.Path ?? "(no prefab)";
+                bool ready = prefab != null && prefab.Ready;
+                s_prefabs.Add(prefab);
+                s_prefabLabels.Add($"{info.RoleType} {info.SurvivorType}  {(ready ? "ready" : "not loaded")}  {path}");
+                API.LogInfo($"[CoopNet] prefab {i}: {s_prefabLabels[^1]}");
+            }
+            s_ghostStatus = $"Found {s_prefabs.Count} survivor prefabs";
+        } catch (Exception e) {
+            s_ghostStatus = "Scan failed: " + e.Message;
+            API.LogError("[CoopNet] " + s_ghostStatus);
+        }
+    }
+
+    static void SpawnGhost(int idx) {
+        DespawnGhost();
+        try {
+            if (idx >= s_prefabs.Count || s_prefabs[idx] == null) { s_ghostStatus = "No such prefab"; return; }
+            var prefab = s_prefabs[idx];
+            if (!prefab.Ready) { s_ghostStatus = "That prefab isn't loaded in this area"; return; }
+            var pos = s_smValid ? Vec(s_smX, s_smY, s_smZ)
+                                : Vec(s_localX + 1.5f, s_localY, s_localZ); // beside me when nobody is connected
+            s_ghost = prefab.instantiate(pos);
+            s_ghostStatus = s_ghost != null ? $"Spawned: {s_prefabLabels[idx]}" : "instantiate returned null";
+            API.LogInfo("[CoopNet] " + s_ghostStatus);
+        } catch (Exception e) {
+            s_ghost = null;
+            s_ghostStatus = "Spawn failed: " + e.Message;
+            API.LogError("[CoopNet] " + s_ghostStatus);
+        }
+    }
+
+    static void DespawnGhost() {
+        if (s_ghost == null) return;
+        try { via.GameObject.destroy(s_ghost); } catch { }
+        s_ghost = null;
+        s_ghostStatus = "Body removed";
+    }
+
+    // After the game has animated and moved everything, put the ghost where the other player is.
+    [Callback(typeof(LateUpdateBehavior), CallbackType.Post)]
+    public static void OnLateUpdate() {
+        ProcessGhostRequests();
+        if (s_ghost == null || !s_smValid) return;
+        try {
+            var t = s_ghost.Transform;
+            t.Position = Vec(s_smX, s_smY, s_smZ);
+            float h = s_smYaw * 0.5f;
+            var rot = t.Rotation;
+            rot.x = 0f; rot.y = MathF.Sin(h); rot.z = 0f; rot.w = MathF.Cos(h);
+            t.Rotation = rot;
+        } catch {
+            s_ghost = null; // destroyed by the game, e.g. on an area change
+            s_ghostStatus = "Body was removed by the game (area change?)";
+        }
+    }
+
     static void ReadLocalPlayer() {
         try {
             var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
             if (player == null) { s_localHasPlayer = false; return; }
             var p = player.Transform.Position;
             s_localX = p.x; s_localY = p.y; s_localZ = p.z;
+            var q = player.Transform.Rotation;
+            s_localYaw = YawFromQuat(q.x, q.y, q.z, q.w);
             s_localHasPlayer = true;
         } catch {
             s_localHasPlayer = false;
@@ -206,6 +311,18 @@ public class CoopNet {
         ImGui.Checkbox("Show P2 marker", ref s_showMarker);
         ImGui.Checkbox("Marker: other matrix order (try if it's in the wrong place)", ref s_columnMajor);
         ImGui.Text(s_markerOnScreen ? "Marker: on screen" : "Marker: off screen / behind you");
+
+        ImGui.Separator();
+        ImGui.Text("Body test (step 4b)");
+        if (ImGui.Button("Scan survivor prefabs")) s_scanRequested = true;
+        ImGui.SameLine();
+        if (ImGui.Button("Remove body")) s_despawnRequested = true;
+        ImGui.Text(s_ghostStatus);
+        for (int i = 0; i < s_prefabLabels.Count; i++) {
+            if (ImGui.Button($"Spawn##{i}")) s_spawnRequest = i;
+            ImGui.SameLine();
+            ImGui.Text(s_prefabLabels[i]);
+        }
     }
 
     // ---------------- connection ----------------
@@ -271,6 +388,7 @@ public class CoopNet {
         w.Write(++s_sendSeq);
         w.Write(s_localHasPlayer);
         w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ);
+        w.Write(s_localYaw);
     });
 
     static void Send(IPEndPoint to, Action<BinaryWriter> build) {
@@ -366,6 +484,7 @@ public class CoopNet {
                 s_remoteSeq = seq;
                 s_remoteHasPlayer = r.ReadBoolean();
                 s_remoteX = r.ReadSingle(); s_remoteY = r.ReadSingle(); s_remoteZ = r.ReadSingle();
+                s_remoteYaw = r.ReadSingle();
                 break;
             }
             case MsgBye: {

@@ -15,7 +15,7 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 1;
+    const int ProtocolVersion = 2; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
 
     static UdpClient udp;
@@ -68,7 +68,8 @@ static class FakePeer {
                 double t = now / 1000.0;
                 float ox = rHas ? rx : -30f, oy = rHas ? ry : 0f, oz = rHas ? rz : -10f;
                 float x = ox + 3f * (float)Math.Cos(t * 0.8), y = oy, z = oz + 3f * (float)Math.Sin(t * 0.8);
-                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); });
+                float yaw = (float)Math.Atan2(-Math.Sin(t * 0.8), Math.Cos(t * 0.8)); // face along the circle (+Z forward)
+                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); });
 
                 if (now - lastPing >= 1000) {
                     lastPing = now;
@@ -150,6 +151,7 @@ static class FakePeer {
                         rSeq = s;
                         rHas = r.ReadBoolean();
                         rx = r.ReadSingle(); ry = r.ReadSingle(); rz = r.ReadSingle();
+                        r.ReadSingle(); // yaw
                         break;
                     }
                     case MsgBye:
