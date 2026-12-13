@@ -6,6 +6,7 @@
 //   dotnet run --project FakePeer -- host 39500   -> host, then press Join in the game
 //
 // The fake player walks in a 3 m circle around the game's player (or a fixed point until it knows where you are).
+// It echoes the game's own animation back, so the body copies whatever your character is doing.
 
 using System;
 using System.Diagnostics;
@@ -15,7 +16,7 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 2; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 3; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
 
     static UdpClient udp;
@@ -30,6 +31,7 @@ static class FakePeer {
     static bool rHas;
     static uint rSeq;
     static int packetsIn;
+    static byte[] echoAnim = new byte[] { 0 }; // game's animation layers, sent back so the body copies you
 
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "join";
@@ -69,7 +71,7 @@ static class FakePeer {
                 float ox = rHas ? rx : -30f, oy = rHas ? ry : 0f, oz = rHas ? rz : -10f;
                 float x = ox + 3f * (float)Math.Cos(t * 0.8), y = oy, z = oz + 3f * (float)Math.Sin(t * 0.8);
                 float yaw = (float)Math.Atan2(-Math.Sin(t * 0.8), Math.Cos(t * 0.8)); // face along the circle (+Z forward)
-                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); });
+                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(echoAnim); });
 
                 if (now - lastPing >= 1000) {
                     lastPing = now;
@@ -152,6 +154,11 @@ static class FakePeer {
                         rHas = r.ReadBoolean();
                         rx = r.ReadSingle(); ry = r.ReadSingle(); rz = r.ReadSingle();
                         r.ReadSingle(); // yaw
+                        int nl = Math.Min((int)r.ReadByte(), 4);
+                        var anim = new byte[1 + nl * 16];
+                        anim[0] = (byte)nl;
+                        r.Read(anim, 1, nl * 16);
+                        echoAnim = anim;
                         break;
                     }
                     case MsgBye:

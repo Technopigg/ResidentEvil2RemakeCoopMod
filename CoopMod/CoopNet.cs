@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 2; // 2: state carries yaw
+    const int ProtocolVersion = 3; // 2: state carries yaw; 3: animation layers
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -43,6 +43,18 @@ public class CoopNet {
 
     // --- data from the peer ---
     static float s_remoteX, s_remoteY, s_remoteZ, s_remoteYaw;
+
+    // --- animation (step 4c): what each motion layer is playing ---
+    const int MaxLayers = 4;
+    struct LayerState { public uint Bank, Motion; public float Frame, Speed; }
+    static readonly LayerState[] s_localLayers = new LayerState[MaxLayers];
+    static int s_localLayerCount;
+    static readonly LayerState[] s_remoteLayers = new LayerState[MaxLayers];
+    static volatile int s_remoteLayerCount;
+    static readonly object s_animLock = new();
+    static bool s_syncAnim = true;
+    static string s_animStatus = "";
+    static _System.Type s_motionType;
     static bool s_remoteHasPlayer;
     static uint s_remoteSeq;
     static double s_pingMs = -1;
@@ -379,10 +391,65 @@ public class CoopNet {
             var rot = t.Rotation;
             rot.x = 0f; rot.y = MathF.Sin(h); rot.z = 0f; rot.w = MathF.Cos(h);
             t.Rotation = rot;
+            try { ApplyRemoteMotion(); } catch (Exception e) { s_animStatus = "Anim error: " + e.Message; }
         } catch {
             s_ghost = null; // destroyed by the game, e.g. on an area change
             s_ghostStatus = "Body was removed by the game (area change?)";
         }
+    }
+
+    static via.motion.Motion GetMotion(via.GameObject go) {
+        s_motionType ??= via.motion.Motion.REFType.GetRuntimeType().As<_System.Type>();
+        var c = go?.getComponent(s_motionType);
+        return c == null ? null : (c as IObject).As<via.motion.Motion>();
+    }
+
+    static void ReadLocalMotion(via.GameObject player) {
+        try {
+            var motion = GetMotion(player);
+            if (motion == null) { s_localLayerCount = 0; return; }
+            int n = (int)Math.Min(motion.getLayerCount(), (uint)MaxLayers);
+            for (int i = 0; i < n; i++) {
+                var layer = motion.getLayer((uint)i);
+                if (layer == null) { n = i; break; }
+                s_localLayers[i] = new LayerState {
+                    Bank = layer.MotionBankID, Motion = layer.MotionID, Frame = layer.Frame, Speed = layer.Speed
+                };
+            }
+            s_localLayerCount = n;
+        } catch {
+            s_localLayerCount = 0;
+        }
+    }
+
+    // Make the body play what the other player's character is playing. Same character, same
+    // motion banks, so bank and motion ids line up. Only switch when the motion changes, and only
+    // correct the frame when it drifts, so the body animates smoothly between packets.
+    static void ApplyRemoteMotion() {
+        if (!s_syncAnim) return;
+        var motion = GetMotion(s_ghost);
+        if (motion == null) { s_animStatus = "Body has no Motion component"; return; }
+        LayerState[] layers = new LayerState[MaxLayers];
+        int n;
+        lock (s_animLock) { n = s_remoteLayerCount; Array.Copy(s_remoteLayers, layers, n); }
+        int applied = 0, missing = 0;
+        uint ghostLayers = motion.getLayerCount();
+        for (int i = 0; i < n && i < ghostLayers; i++) {
+            var want = layers[i];
+            if (want.Bank == 0 && want.Motion == 0) continue;
+            var layer = motion.getLayer((uint)i);
+            if (layer == null) continue;
+            if (layer.MotionBankID != want.Bank || layer.MotionID != want.Motion) {
+                if (motion.findMotionBank(want.Bank) == null) { missing++; continue; }
+                layer.changeMotion(want.Bank, want.Motion, want.Frame);
+            } else if (MathF.Abs(layer.Frame - want.Frame) > 6f) {
+                layer.Frame = want.Frame; // resync when more than 6 frames off
+            }
+            layer.Speed = want.Speed;
+            applied++;
+        }
+        s_animStatus = $"Anim: {applied}/{n} layers synced" + (missing > 0 ? $", {missing} need a bank this body lacks" : "")
+                     + $"  (body has {ghostLayers} layers)";
     }
 
     static void ReadLocalPlayer() {
@@ -394,6 +461,7 @@ public class CoopNet {
             var q = player.Transform.Rotation;
             s_localYaw = YawFromQuat(q.x, q.y, q.z, q.w);
             s_localHasPlayer = true;
+            ReadLocalMotion(player);
         } catch {
             s_localHasPlayer = false;
         }
@@ -438,6 +506,12 @@ public class CoopNet {
         if (ImGui.Button("Force visible")) s_forceVisibleRequested = true;
         ImGui.SameLine();
         if (ImGui.Button("Dress body")) s_dressFrames = 120;
+        ImGui.Checkbox("Copy animation", ref s_syncAnim);
+        if (s_ghost != null && s_animStatus.Length > 0) ImGui.Text(s_animStatus);
+        if (s_localLayerCount > 0) {
+            var l0 = s_localLayers[0];
+            ImGui.Text($"My layer 0: bank {l0.Bank} motion {l0.Motion} frame {l0.Frame:F0}");
+        }
         ImGui.Text(s_ghostStatus);
         if (s_ghostInfo.Length > 0) ImGui.TextWrapped(s_ghostInfo);
         for (int i = 0; i < s_prefabLabels.Count; i++) {
@@ -512,6 +586,12 @@ public class CoopNet {
         w.Write(s_localHasPlayer);
         w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ);
         w.Write(s_localYaw);
+        int n = s_localLayerCount;
+        w.Write((byte)n);
+        for (int i = 0; i < n; i++) {
+            var l = s_localLayers[i];
+            w.Write(l.Bank); w.Write(l.Motion); w.Write(l.Frame); w.Write(l.Speed);
+        }
     });
 
     static void Send(IPEndPoint to, Action<BinaryWriter> build) {
@@ -608,6 +688,14 @@ public class CoopNet {
                 s_remoteHasPlayer = r.ReadBoolean();
                 s_remoteX = r.ReadSingle(); s_remoteY = r.ReadSingle(); s_remoteZ = r.ReadSingle();
                 s_remoteYaw = r.ReadSingle();
+                int layerCount = Math.Min((int)r.ReadByte(), MaxLayers);
+                lock (s_animLock) {
+                    for (int i = 0; i < layerCount; i++)
+                        s_remoteLayers[i] = new LayerState {
+                            Bank = r.ReadUInt32(), Motion = r.ReadUInt32(), Frame = r.ReadSingle(), Speed = r.ReadSingle()
+                        };
+                    s_remoteLayerCount = layerCount;
+                }
                 break;
             }
             case MsgBye: {
