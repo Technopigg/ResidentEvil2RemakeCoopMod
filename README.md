@@ -16,3 +16,9 @@ REFramework C# plugin for online co-op in Resident Evil 2 Remake (Game Pass buil
 
 ## Step 1: CoopHello.cs
 Logs the player's position to `Content\re2_framework_log.txt` once a second and shows it in the REFramework menu (Insert) under "Co-op Hello".
+
+## Step 3: CoopNet.cs
+UDP link between the two PCs (no extra DLLs). In the REFramework menu, "Co-op Net":
+- Host: press **Host**. Windows Firewall must allow inbound UDP on the port (default 39500) for re2.exe.
+- Guest: type the host's IP (their ZeroTier/Tailscale IP over the internet, or 127.0.0.1 to test alone) and press **Join**.
+Both sides then show ping, packet counts and the other player's position 20 times a second.
