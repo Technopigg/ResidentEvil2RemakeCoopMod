@@ -112,6 +112,7 @@ public class CoopNet {
             if (s_role == Role.Guest && s_lastHeardMs < 0) SendHello(peer); // keep knocking until the host answers
         }
         if (s_lastHeardMs >= 0 && now - s_lastHeardMs > TimeoutMs) {
+            if (s_status != "Peer timed out") s_peerGone = true;
             s_status = "Peer timed out";
         }
     }
@@ -183,6 +184,47 @@ public class CoopNet {
         dl.AddText(new System.Numerics.Vector2(p.X + r + 4f, p.Y - 7f), text, label);
     }
 
+    // ---------------- body lifecycle: saves and disconnects (edge cases) ----------------
+    // Saving with an extra character in the world can break a run (HUNK'y Friend warns about this),
+    // so the body is removed just before any game save and put back a few seconds later.
+    [MethodHook(typeof(app.ropeway.gamemastering.SaveDataManager), nameof(app.ropeway.gamemastering.SaveDataManager.requestSaveGameData), MethodHookType.Pre, false)]
+    static PreHookResult OnSaveRequested(Span<ulong> args) { RemoveBodyForSave("save"); return PreHookResult.Continue; }
+
+    [MethodHook(typeof(app.ropeway.gamemastering.SaveDataManager), nameof(app.ropeway.gamemastering.SaveDataManager.requestSaveGameDataAuto), MethodHookType.Pre, false)]
+    static PreHookResult OnAutoSaveRequested(Span<ulong> args) { RemoveBodyForSave("autosave"); return PreHookResult.Continue; }
+
+    static void RemoveBodyForSave(string what) {
+        try {
+            if (s_ghost == null && s_spawned.Count == 0) return;
+            int keep = s_lastSpawnIndex;
+            DespawnGhost();
+            s_lastSpawnIndex = keep;
+            s_respawnAt = s_clock.ElapsedMilliseconds + 4000;
+            Toast($"P2's body removed for the {what}; it comes back in a few seconds");
+        } catch (Exception e) {
+            API.LogError("[CoopNet] save hook: " + e.Message);
+        }
+    }
+
+    // Peer left: remove the body. Peer back: bring it back (same prefab as before).
+    static void HandleBodyLifecycle(long now) {
+        if (s_peerGone) {
+            s_peerGone = false;
+            if (s_ghost != null) { int keep = s_lastSpawnIndex; DespawnGhost(); s_lastSpawnIndex = keep; Toast("P2 left; body removed"); }
+        }
+        if (s_peerBack) {
+            s_peerBack = false;
+            if (s_ghost == null && s_lastSpawnIndex >= 0) s_respawnAt = now + 500;
+        }
+        if (s_respawnAt >= 0 && now >= s_respawnAt) {
+            s_respawnAt = -1;
+            if (s_ghost == null && s_lastSpawnIndex >= 0 && s_role != Role.None && s_remoteHasPlayer) {
+                if (s_prefabs.Count == 0) ScanPrefabs();
+                SpawnGhost(s_lastSpawnIndex);
+            }
+        }
+    }
+
     // ---------------- ghost body (step 4b) ----------------
     // The game keeps prefabs for each survivor (Leon, Claire, ...) in SurvivorManager, in three
     // roles: Player (controllable), Npc (AI partner) and Actor (cutscene puppet). We list them,
@@ -230,7 +272,7 @@ public class CoopNet {
     // Requests from the menu are carried out here, on the game thread.
     static void ProcessGhostRequests() {
         if (s_scanRequested) { s_scanRequested = false; ScanPrefabs(); }
-        if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); }
+        if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); s_lastSpawnIndex = -1; } // manual removal: don't bring it back
         int idx = s_spawnRequest;
         if (idx >= 0) { s_spawnRequest = -1; SpawnGhost(idx); }
         int li = s_loadRequest;
@@ -274,8 +316,13 @@ public class CoopNet {
         }
     }
 
+    static int s_lastSpawnIndex = -1;    // so the body can come back after a save or a reconnect
+    static long s_respawnAt = -1;
+    static volatile bool s_peerGone, s_peerBack;
+
     static void SpawnGhost(int idx) {
         DespawnGhost();
+        s_lastSpawnIndex = idx;
         try {
             if (idx >= s_prefabs.Count || s_prefabs[idx] == null) { s_ghostStatus = "No such prefab"; return; }
             var prefab = s_prefabs[idx];
@@ -471,6 +518,7 @@ public class CoopNet {
     [Callback(typeof(LateUpdateBehavior), CallbackType.Post)]
     public static void OnLateUpdate() {
         ProcessGhostRequests();
+        HandleBodyLifecycle(s_clock.ElapsedMilliseconds);
         if (s_ghost == null || !s_smValid) return;
         try {
             var t = s_ghost.Transform;
@@ -766,6 +814,7 @@ public class CoopNet {
                     s_status = $"Version mismatch (mine {ProtocolVersion}, theirs {version})";
                     return;
                 }
+                s_peerBack = true;
                 if (s_role == Role.Host) {
                     s_status = $"Guest connected from {from}";
                     SendHello(from); // answer so the guest knows we're here
@@ -807,6 +856,7 @@ public class CoopNet {
             case MsgReliable: HandleReliable(r, from); break;
             case MsgAck: HandleAck(r); break;
             case MsgBye: {
+                s_peerGone = true;
                 s_status = "Peer disconnected";
                 s_remoteHasPlayer = false;
                 if (s_role == Role.Host) lock (s_lock) s_peer = null; // free the slot for a rejoin

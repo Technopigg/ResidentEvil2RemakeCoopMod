@@ -75,3 +75,8 @@ Menu: Co-op Net > "Items and ammo".
 
 FakePeer keys for testing: `a` ask the game for ammo, `g` give the game 10 rounds, `w` pretend FakePeer
 found a weapon, `r` refuse gifts (tests the send-back path). FakePeer answers F5 automatically.
+
+## Edge cases handled so far
+- **Saving**: the body is removed just before any manual save or autosave and comes back 4 s later
+  (hooks on SaveDataManager.requestSaveGameData / requestSaveGameDataAuto).
+- **Partner disconnects or times out**: the body is removed. When they reconnect it is spawned again.
