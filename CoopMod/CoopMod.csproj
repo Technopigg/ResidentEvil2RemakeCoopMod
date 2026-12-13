@@ -37,9 +37,7 @@
     </Reference>
     <!-- Game type proxies (app.ropeway.*, via.*). REFramework generates these on the first
          game launch after the C# API is installed. Reload the project in Rider after that. -->
-    <GeneratedRefs Include="$(PluginsDir)\managed\generated\*.dll" />
-    <Reference Include="@(GeneratedRefs->'%(Filename)')">
-      <HintPath>%(GeneratedRefs.FullPath)</HintPath>
+    <Reference Include="$(PluginsDir)\managed\generated\*.dll">
       <Private>false</Private>
     </Reference>
   </ItemGroup>
