@@ -41,3 +41,12 @@ FakePeer circles 3 m around you, so the dot should orbit your character.
 Press **Spawn** on one to create it as the other player's body; it is pinned to the network position and facing every frame.
 Try the Actor and Npc entries first, since a Player copy may react to your controller. Report which one behaves best.
 Network protocol is now version 2 (adds facing), so rebuild FakePeer too.
+
+## Known issues
+- **Floating flashlight left in the world** (seen 2026-12-13). Bodies spawned before the costume fix, or before a
+  Reload Scripts, were never destroyed: early test spawns (e.g. ACTOR PL7800) are only a skeleton plus a flashlight,
+  so they show as a floating flashlight. Fixed going forward: every spawned body is tracked and removed by
+  "Remove body", on a new spawn, and when the plugin unloads. Orphans from older builds disappear on an area
+  change or game restart.
+- The body slides with no walk animation yet (next step).
+- The P2 marker uses a column-major camera matrix, verified on the Game Pass build.

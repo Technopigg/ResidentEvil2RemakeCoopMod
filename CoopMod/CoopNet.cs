@@ -72,6 +72,7 @@ public class CoopNet {
     [PluginExitPoint]
     public static void Unload() {
         Stop();
+        DespawnGhost(); // a script reload would otherwise orphan the body
         API.LogInfo("[CoopNet] unloaded");
     }
 
@@ -186,6 +187,7 @@ public class CoopNet {
     static volatile bool s_scanRequested, s_despawnRequested;
     static volatile int s_spawnRequest = -1;
     static via.GameObject s_ghost;
+    static readonly List<via.GameObject> s_spawned = new(); // everything we created, so nothing is left behind
     static string s_ghostStatus = "No body spawned";
 
     // via.vec3 is a proxy interface, so build a fresh value from Zero * 0 (never modify Zero itself).
@@ -249,6 +251,7 @@ public class CoopNet {
             var pos = s_smValid ? Vec(s_smX, s_smY, s_smZ)
                                 : Vec(s_localX + 1.5f, s_localY, s_localZ); // beside me when nobody is connected
             s_ghost = prefab.instantiate(pos);
+            if (s_ghost != null) { s_ghost.Name = "CoopGhost"; s_spawned.Add(s_ghost); }
             s_ghostStatus = s_ghost != null ? $"Spawned: {s_prefabLabels[idx]}" : "instantiate returned null";
             API.LogInfo("[CoopNet] " + s_ghostStatus);
             if (s_ghost != null) { s_dressFrames = 120; DescribeGhost(); API.LogInfo("[CoopNet] body: " + s_ghostInfo.Replace("\n", " | ")); }
@@ -352,9 +355,13 @@ public class CoopNet {
         s_ghostInfo = sb.ToString();
     }
 
+    // Destroys every body this plugin spawned, not only the current one. Earlier versions only
+    // removed the last body, which left orphans such as a floating flashlight from test spawns.
     static void DespawnGhost() {
-        if (s_ghost == null) return;
-        try { via.GameObject.destroy(s_ghost); } catch { }
+        foreach (var go in s_spawned) {
+            try { via.GameObject.destroy(go); } catch { }
+        }
+        s_spawned.Clear();
         s_ghost = null;
         s_ghostInfo = "";
         s_ghostStatus = "Body removed";
