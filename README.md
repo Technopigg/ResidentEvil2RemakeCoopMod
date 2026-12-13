@@ -52,9 +52,26 @@ Network protocol is now version 2 (adds facing), so rebuild FakePeer too.
   copies read your controller. Use "Find stray survivors" to list and remove leftovers, or restart the game.
 - A Player-prefab body may also react to your controller. "Body components" lets you switch parts off to find which.
 - One animation layer uses a motion bank the spawned body lacks; the menu shows its id.
+- Weapon finds are detected as "first time this gun is in my inventory this session", so taking a gun
+  out of the item box for the first time also counts as a find.
+- Items are still per player: there is no shared world yet, so both players can pick up their own copy
+  of every item. World sync (step 7) fixes that.
 - The P2 marker uses a column-major camera matrix, verified on the Game Pass build.
 
 ## Step 4c: animation
 State packets carry up to 4 motion layers; the body plays the same motion and frame.
 FakePeer now defaults to **follow** mode: it replays you 1 s late and 2 m to your right, animation included,
 so the walk cycle matches its movement. Add `circle` to the command for the old circling test.
+
+## Step 5: items and ammo (protocol v4)
+Menu: Co-op Net > "Items and ammo".
+- **Give to P2**: every slot has buttons (1 / Half / All for items, Give for weapons). The item leaves your
+  inventory first; if P2 has no room it comes back, and if P2 never answers it is returned to you.
+- **F5** asks P2 for ammo for your equipped gun. P2 answers automatically with up to half their stock
+  (untick "Answer ammo requests automatically" to decide yourself). **F6** sends P2 ammo for *their* gun.
+- **Weapon finds**: the first time a gun appears in your inventory this session, P2 is told and gets
+  a different gun that uses the same ammo (or the same gun, or nothing; set in the menu).
+- On-screen messages appear at the top of the screen for 5 seconds.
+
+FakePeer keys for testing: `a` ask the game for ammo, `g` give the game 10 rounds, `w` pretend FakePeer
+found a weapon, `r` refuse gifts (tests the send-back path). FakePeer answers F5 automatically.

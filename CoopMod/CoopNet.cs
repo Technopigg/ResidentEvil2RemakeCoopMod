@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 3; // 2: state carries yaw; 3: animation layers
+    const int ProtocolVersion = 4; // 2: yaw; 3: animation layers; 4: equipped ammo + reliable events
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -95,6 +95,7 @@ public class CoopNet {
         ReadLocalPlayer();
         long now = s_clock.ElapsedMilliseconds;
         SmoothRemote(now);
+        UpdateItems(now);
         if (s_role == Role.None) return;
 
         IPEndPoint peer;
@@ -580,6 +581,8 @@ public class CoopNet {
             ImGui.Text($"Distance: {MathF.Sqrt(dx * dx + dy * dy + dz * dz):F1} m");
         }
         ImGui.Separator();
+        DrawItemsUI();
+        ImGui.Separator();
         ImGui.Checkbox("Show P2 marker", ref s_showMarker);
         ImGui.Checkbox("Marker: other matrix order (try if it's in the wrong place)", ref s_columnMajor);
         ImGui.Text(s_markerOnScreen ? "Marker: on screen" : "Marker: off screen / behind you");
@@ -665,6 +668,7 @@ public class CoopNet {
         s_lastHeardMs = -1;
         s_pingMs = -1;
         s_remoteHasPlayer = false;
+        ResetEvents();
         s_status = "Not connected";
     }
 
@@ -692,6 +696,7 @@ public class CoopNet {
             var l = s_localLayers[i];
             w.Write(l.Bank); w.Write(l.Motion); w.Write(l.Frame); w.Write(l.Speed);
         }
+        w.Write(s_localMainBullet);
     });
 
     static void Send(IPEndPoint to, Action<BinaryWriter> build) {
@@ -796,8 +801,11 @@ public class CoopNet {
                         };
                     s_remoteLayerCount = layerCount;
                 }
+                s_remoteMainBullet = r.ReadInt32();
                 break;
             }
+            case MsgReliable: HandleReliable(r, from); break;
+            case MsgAck: HandleAck(r); break;
             case MsgBye: {
                 s_status = "Peer disconnected";
                 s_remoteHasPlayer = false;
@@ -805,5 +813,439 @@ public class CoopNet {
                 break;
             }
         }
+    }
+
+    // =====================================================================================
+    // Step 5: items between players (reliable events, trading, ammo hotkeys, weapon finds)
+    // =====================================================================================
+    //
+    // Reliable channel: MsgReliable carries an id + event; the receiver always answers MsgAck and
+    // ignores ids it has already seen. The sender resends every 250 ms, up to 20 times, then gives
+    // up and runs the event's fail action (for gifts: put the item back in my inventory).
+    //
+    // Ownership rule for gifts: the giver removes the item first, then sends it. If the receiver
+    // can't take it (full inventory) it sends it back as GiftRefused, so items are never duplicated
+    // or lost.
+
+    const byte MsgReliable = 6, MsgAck = 7;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5;
+    const byte GiftItem = 0, GiftWeapon = 1;
+
+    class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
+    static readonly Dictionary<uint, PendingEvent> s_pendingEvents = new();
+    static readonly object s_relLock = new();
+    static uint s_nextEventId = 1;
+    static readonly HashSet<uint> s_seenEvents = new();
+    static readonly Queue<uint> s_seenOrder = new();
+    static readonly System.Collections.Concurrent.ConcurrentQueue<byte[]> s_inbox = new();
+    static readonly System.Collections.Concurrent.ConcurrentQueue<Action> s_failed = new();
+
+    static void SendEvent(byte ev, Action<BinaryWriter> body, Action onFail = null) {
+        IPEndPoint peer;
+        lock (s_lock) peer = s_peer;
+        if (peer == null || s_udp == null) { onFail?.Invoke(); Toast("Not connected"); return; }
+        uint id;
+        byte[] data;
+        lock (s_relLock) {
+            id = s_nextEventId++;
+            using var ms = new MemoryStream(64);
+            using (var w = new BinaryWriter(ms)) { w.Write(MsgReliable); w.Write(id); w.Write(ev); body?.Invoke(w); }
+            data = ms.ToArray();
+            s_pendingEvents[id] = new PendingEvent { Id = id, Data = data, LastSend = s_clock.ElapsedMilliseconds, OnFail = onFail };
+        }
+        SendRaw(peer, data);
+    }
+
+    static void SendRaw(IPEndPoint to, byte[] buf) {
+        try { s_udp?.Send(buf, buf.Length, to); Interlocked.Increment(ref s_packetsOut); } catch { }
+    }
+
+    // Game thread, every frame.
+    static void PumpEvents(long now) {
+        IPEndPoint peer;
+        lock (s_lock) peer = s_peer;
+        if (peer != null) {
+            List<PendingEvent> giveUp = null;
+            lock (s_relLock) {
+                foreach (var p in s_pendingEvents.Values) {
+                    if (now - p.LastSend < 250) continue;
+                    if (++p.Tries > 20) { (giveUp ??= new()).Add(p); continue; }
+                    p.LastSend = now;
+                    SendRaw(peer, p.Data);
+                }
+                if (giveUp != null) foreach (var p in giveUp) s_pendingEvents.Remove(p.Id);
+            }
+            if (giveUp != null) foreach (var p in giveUp) { p.OnFail?.Invoke(); }
+        }
+        while (s_failed.TryDequeue(out var f)) f();
+        while (s_inbox.TryDequeue(out var msg)) {
+            try { HandleEvent(msg); } catch (Exception e) { API.LogError("[CoopNet] event failed: " + e.Message); }
+        }
+    }
+
+    // Receive thread: ack, drop duplicates, queue for the game thread.
+    static void HandleReliable(BinaryReader r, IPEndPoint from) {
+        uint id = r.ReadUInt32();
+        Send(from, w => { w.Write(MsgAck); w.Write(id); });
+        lock (s_relLock) {
+            if (!s_seenEvents.Add(id)) return;
+            s_seenOrder.Enqueue(id);
+            while (s_seenOrder.Count > 512) s_seenEvents.Remove(s_seenOrder.Dequeue());
+        }
+        var rest = r.ReadBytes((int)(r.BaseStream.Length - r.BaseStream.Position));
+        s_inbox.Enqueue(rest);
+    }
+
+    static void HandleAck(BinaryReader r) {
+        uint id = r.ReadUInt32();
+        lock (s_relLock) s_pendingEvents.Remove(id);
+    }
+
+    static void ResetEvents() {
+        lock (s_relLock) { s_pendingEvents.Clear(); s_seenEvents.Clear(); s_seenOrder.Clear(); }
+        while (s_inbox.TryDequeue(out var _drop)) { }
+    }
+
+    // ---------------- toasts ----------------
+    static readonly List<(string text, long until)> s_toasts = new();
+    static readonly object s_toastLock = new();
+    static void Toast(string text) {
+        lock (s_toastLock) { s_toasts.Add((text, s_clock.ElapsedMilliseconds + 5000)); if (s_toasts.Count > 6) s_toasts.RemoveAt(0); }
+        API.LogInfo("[CoopNet] " + text);
+    }
+
+    [Callback(typeof(ImGuiRender), CallbackType.Pre)]
+    public static void OnDrawToasts() {
+        List<string> lines = new();
+        long now = s_clock.ElapsedMilliseconds;
+        lock (s_toastLock) { s_toasts.RemoveAll(t => t.until < now); foreach (var t in s_toasts) lines.Add(t.text); }
+        if (lines.Count == 0) return;
+        var dl = ImGui.GetForegroundDrawList();
+        var size = ImGui.GetIO().DisplaySize;
+        float y = size.Y * 0.12f;
+        uint bg = ImGui.GetColorU32(new System.Numerics.Vector4(0f, 0f, 0f, 0.6f));
+        uint fg = ImGui.GetColorU32(new System.Numerics.Vector4(0.6f, 1f, 1f, 1f));
+        foreach (var line in lines) {
+            var ts = ImGui.CalcTextSize(line);
+            float x = (size.X - ts.X) * 0.5f;
+            dl.AddRectFilled(new System.Numerics.Vector2(x - 8, y - 4), new System.Numerics.Vector2(x + ts.X + 8, y + ts.Y + 4), bg, 4f);
+            dl.AddText(new System.Numerics.Vector2(x, y), fg, line);
+            y += ts.Y + 12;
+        }
+    }
+
+    // ---------------- inventory access ----------------
+    static _System.Type s_inventoryType;
+    static app.ropeway.survivor.Inventory GetInventory() {
+        var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+        if (player == null) return null;
+        s_inventoryType ??= app.ropeway.survivor.Inventory.REFType.GetRuntimeType().As<_System.Type>();
+        var c = player.getComponent(s_inventoryType);
+        return c == null ? null : (c as IObject).As<app.ropeway.survivor.Inventory>();
+    }
+
+    static int CountItem(app.ropeway.survivor.Inventory inv, int itemId) =>
+        inv.getNumber((app.ropeway.gamemastering.Item.ID)itemId);
+
+    // Adds stackable items; returns how many actually fit.
+    static int AddItem(int itemId, int number) {
+        var inv = GetInventory();
+        if (inv == null || number <= 0) return 0;
+        var id = (app.ropeway.gamemastering.Item.ID)itemId;
+        int before = inv.getNumber(id);
+        try { if (before > 0) inv.addSlotNumber(id, number); } catch { }
+        int added = inv.getNumber(id) - before;
+        while (added < number) {
+            var empty = inv.getSlotEmpty();
+            if (empty == null) break;
+            int mid = inv.getNumber(id);
+            inv.setSlot(empty.Index, id, number - added, null, null);
+            int now = inv.getNumber(id);
+            if (now <= mid) break; // the game refused
+            added += now - mid;
+        }
+        return added;
+    }
+
+    static bool AddWeapon(int weaponType, int bulletId, int rounds) {
+        var inv = GetInventory();
+        if (inv == null) return false;
+        var empty = inv.getSlotEmpty();
+        if (empty == null) return false;
+        return inv.setSlot(empty.Index, (app.ropeway.EquipmentDefine.WeaponType)weaponType,
+                           (app.ropeway.EquipmentDefine.WeaponParts)0, (app.ropeway.gamemastering.Item.ID)bulletId, rounds, null);
+    }
+
+    static bool HasWeapon(app.ropeway.survivor.Inventory inv, int weaponType) =>
+        inv.getNumber((app.ropeway.EquipmentDefine.WeaponType)weaponType) > 0 || inv.getSlots((app.ropeway.EquipmentDefine.WeaponType)weaponType).Count > 0;
+
+    // First ammo item a weapon takes, from the game's own weapon table.
+    static int BulletItemForWeapon(int weaponType) {
+        try {
+            var em = API.GetManagedSingletonT<app.ropeway.EquipmentManager>();
+            var list = em?.getMainWeaponBulletList((app.ropeway.EquipmentDefine.WeaponType)weaponType, (app.ropeway.EquipmentDefine.WeaponParts)0);
+            if (list == null || list.Count == 0) return 0;
+            return (int)app.ropeway.EquipmentDefine.getItemID(list[0]);
+        } catch { return 0; }
+    }
+
+    static string WeaponName(int weaponType) => ((app.ropeway.EquipmentDefine.WeaponType)weaponType).ToString();
+
+    // What I have equipped, for the state packet, so the partner's F6 knows which ammo to send me.
+    static int s_localMainBullet, s_remoteMainBullet;
+    static void ReadLocalEquip() {
+        try {
+            var slot = GetInventory()?.MainSlot;
+            s_localMainBullet = slot != null && slot.IsWeapon ? (int)slot.BulletID : 0;
+        } catch { s_localMainBullet = 0; }
+    }
+
+    // ---------------- gifts ----------------
+    // Give from one of my slots. Items: 'count' of the stack. Weapons: the whole weapon with its loaded rounds.
+    static volatile int s_giveSlotRequest = -1, s_giveCount;
+    static void GiveFromSlot(int index, int count) {
+        var inv = GetInventory();
+        if (inv == null) return;
+        var slot = inv.getSlot(index);
+        if (slot == null || slot.IsBlank) return;
+        string name = SlotName(slot);
+        if (slot.IsWeapon) {
+            int wt = (int)slot.WeaponType, bullet = (int)slot.BulletID, rounds = slot.Number;
+            if (!inv.removeSlot(index)) { Toast("Couldn't take " + name + " out of your inventory"); return; }
+            SendEvent(EvItemGift, w => { w.Write(GiftWeapon); w.Write(wt); w.Write(rounds); w.Write(bullet); w.Write(name); },
+                      () => s_failed.Enqueue(() => { AddWeapon(wt, bullet, rounds); Toast($"{name} couldn't be sent, kept it"); }));
+            Toast($"Sent {name} to P2");
+        } else {
+            int id = (int)slot.ItemID;
+            count = Math.Clamp(count, 1, slot.Number);
+            int removed = inv.reduceSlot(index, count);
+            if (removed <= 0) removed = count; // some builds return what's left rather than what was removed
+            SendEvent(EvItemGift, w => { w.Write(GiftItem); w.Write(id); w.Write(count); w.Write(0); w.Write(name); },
+                      () => s_failed.Enqueue(() => { AddItem(id, count); Toast($"{name} x{count} couldn't be sent, kept it"); }));
+            Toast($"Sent {name} x{count} to P2");
+        }
+    }
+
+    static string SlotName(app.ropeway.inventory.Slot slot) {
+        try {
+            var n = slot.IsWeapon ? slot.WeaponName : slot.ItemName;
+            if (!string.IsNullOrEmpty(n)) return n;
+        } catch { }
+        return slot.IsWeapon ? slot.WeaponType.ToString() : slot.ItemID.ToString();
+    }
+
+    // ---------------- ammo hotkeys ----------------
+    // F5: ask the partner for ammo for my equipped weapon. F6: send the partner ammo for theirs.
+    const int AmmoAskAmount = 15;
+    static bool s_autoShareAmmo = true;   // answer F5 requests automatically
+    static void RequestAmmo() {
+        if (s_localMainBullet == 0) { Toast("Equip a gun first"); return; }
+        int bullet = s_localMainBullet;
+        SendEvent(EvAmmoRequest, w => { w.Write(bullet); w.Write(AmmoAskAmount); });
+        Toast("Asked P2 for ammo");
+    }
+
+    static void GiveAmmoToPartner(int bullet, int want, bool fromRequest) {
+        var inv = GetInventory();
+        if (inv == null) return;
+        if (bullet == 0) { Toast("P2 has no gun equipped"); return; }
+        int have = CountItem(inv, bullet);
+        int give = Math.Min(want, Math.Max(have / 2, Math.Min(have, 1))); // up to half, at least 1 if I have any
+        string name = ((app.ropeway.gamemastering.Item.ID)bullet).ToString();
+        if (give <= 0) {
+            if (fromRequest) SendEvent(EvNotice, w => w.Write("P2 has no ammo for that gun"));
+            Toast("You have no ammo for P2's gun");
+            return;
+        }
+        inv.reduceSlot((app.ropeway.gamemastering.Item.ID)bullet, give);
+        SendEvent(EvItemGift, w => { w.Write(GiftItem); w.Write(bullet); w.Write(give); w.Write(0); w.Write("ammo"); },
+                  () => s_failed.Enqueue(() => { AddItem(bullet, give); Toast("Ammo couldn't be sent, kept it"); }));
+        Toast($"Sent {give} ammo to P2");
+    }
+
+    // ---------------- weapon finds ----------------
+    // When a weapon appears in my inventory for the first time this session, tell the partner.
+    // They get a different gun that uses the same ammo if one exists, otherwise the same gun.
+    enum WeaponRewardMode { Alternate, Same, Off }
+    static WeaponRewardMode s_weaponReward = WeaponRewardMode.Alternate;
+    static readonly HashSet<int> s_weaponsSeen = new();
+    static readonly HashSet<int> s_weaponsFromPartner = new();
+    static bool s_weaponsPrimed;
+    static long s_lastWeaponScan;
+
+    static void ScanForNewWeapons(long now) {
+        if (now - s_lastWeaponScan < 1000) return;
+        s_lastWeaponScan = now;
+        var inv = GetInventory();
+        if (inv == null) { s_weaponsPrimed = false; return; }
+        var current = new List<int>();
+        var slots = inv.Slots;
+        for (int i = 0; i < slots.Count; i++) {
+            var s = slots[i];
+            if (s != null && !s.IsBlank && s.IsWeapon) current.Add((int)s.WeaponType);
+        }
+        var fresh = current.FindAll(w => !s_weaponsSeen.Contains(w));
+        foreach (var w in current) s_weaponsSeen.Add(w);
+        if (!s_weaponsPrimed) { s_weaponsPrimed = true; return; }       // first look after a load: just remember
+        if (fresh.Count != 1) return;                                     // several at once = a load, not a pickup
+        int found = fresh[0];
+        if (s_weaponsFromPartner.Remove(found)) return;                   // it was a gift, not a find
+        if (s_role == Role.None || s_weaponReward == WeaponRewardMode.Off) return;
+        SendEvent(EvWeaponFound, w => { w.Write(found); w.Write(WeaponName(found)); });
+        Toast($"You found {WeaponName(found)}; P2 gets a gun too");
+    }
+
+    static int PickRewardWeapon(int found, app.ropeway.survivor.Inventory inv) {
+        if (s_weaponReward == WeaponRewardMode.Same) return found;
+        int ammo = BulletItemForWeapon(found);
+        if (ammo != 0) {
+            // Same ammo, different gun, one I don't already have. Main story guns only (WP0000..WP4600).
+            for (int wt = 1; wt <= 49; wt++) {
+                if (wt == found || HasWeapon(inv, wt)) continue;
+                if (!app.ropeway.EquipmentDefine.isMainWeapon((app.ropeway.EquipmentDefine.WeaponType)wt)) continue;
+                if (BulletItemForWeapon(wt) == ammo) return wt;
+            }
+        }
+        return found;
+    }
+
+    // ---------------- incoming events (game thread) ----------------
+    static void HandleEvent(byte[] msg) {
+        using var r = new BinaryReader(new MemoryStream(msg));
+        byte ev = r.ReadByte();
+        switch (ev) {
+            case EvNotice:
+                Toast(r.ReadString());
+                break;
+            case EvItemGift: {
+                byte kind = r.ReadByte(); int id = r.ReadInt32(); int number = r.ReadInt32(); int bullet = r.ReadInt32(); string name = r.ReadString();
+                if (kind == GiftWeapon) {
+                    s_weaponsFromPartner.Add(id);
+                    if (AddWeapon(id, bullet, number)) Toast($"P2 gave you {name}");
+                    else {
+                        s_weaponsFromPartner.Remove(id);
+                        SendEvent(EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(number); w.Write(bullet); w.Write(name); });
+                        Toast($"No room for {name}, sent it back");
+                    }
+                } else {
+                    int got = AddItem(id, number);
+                    if (got > 0) Toast($"P2 gave you {name} x{got}");
+                    if (got < number) {
+                        int back = number - got;
+                        SendEvent(EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(back); w.Write(bullet); w.Write(name); });
+                        Toast($"No room for {back} {name}, sent back");
+                    }
+                }
+                break;
+            }
+            case EvGiftRefused: {
+                byte kind = r.ReadByte(); int id = r.ReadInt32(); int number = r.ReadInt32(); int bullet = r.ReadInt32(); string name = r.ReadString();
+                if (kind == GiftWeapon) AddWeapon(id, bullet, number); else AddItem(id, number);
+                Toast($"P2 had no room, {name} came back");
+                break;
+            }
+            case EvAmmoRequest: {
+                int bullet = r.ReadInt32(); int want = r.ReadInt32();
+                if (s_autoShareAmmo) GiveAmmoToPartner(bullet, want, true);
+                else { SendEvent(EvNotice, w => w.Write("P2 has auto-share off")); Toast("P2 asked for ammo (press F6 to send)"); }
+                break;
+            }
+            case EvWeaponFound: {
+                int found = r.ReadInt32(); string name = r.ReadString();
+                var inv = GetInventory();
+                if (inv == null) break;
+                int reward = PickRewardWeapon(found, inv);
+                if (HasWeapon(inv, reward)) { Toast($"P2 found {name} (you already have yours)"); break; }
+                int bullet = BulletItemForWeapon(reward);
+                s_weaponsFromPartner.Add(reward);
+                if (AddWeapon(reward, bullet, 0)) Toast($"P2 found {name}, you got {WeaponName(reward)}");
+                else { s_weaponsFromPartner.Remove(reward); Toast($"P2 found {name}, but your inventory is full"); }
+                break;
+            }
+        }
+    }
+
+    // ---------------- hotkeys (Win32, only while the game window is focused) ----------------
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    const int VK_F5 = 0x74, VK_F6 = 0x75;
+    static bool s_f5Down, s_f6Down;
+
+    static bool GameFocused() {
+        GetWindowThreadProcessId(GetForegroundWindow(), out uint pid);
+        return pid == (uint)Environment.ProcessId;
+    }
+
+    static void PollHotkeys() {
+        bool focused = GameFocused();
+        bool f5 = focused && (GetAsyncKeyState(VK_F5) & 0x8000) != 0;
+        bool f6 = focused && (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        if (f5 && !s_f5Down && s_role != Role.None) RequestAmmo();
+        if (f6 && !s_f6Down && s_role != Role.None) GiveAmmoToPartner(s_remoteMainBullet, AmmoAskAmount, false);
+        s_f5Down = f5; s_f6Down = f6;
+    }
+
+    // ---------------- menu ----------------
+    static void DrawItemsUI() {
+        if (!ImGui.TreeNode("Items and ammo (step 5)")) return;
+        ImGui.Text("F5: ask P2 for ammo for your gun.  F6: send P2 ammo for their gun.");
+        ImGui.Checkbox("Answer ammo requests automatically (up to half your stock)", ref s_autoShareAmmo);
+        int mode = (int)s_weaponReward;
+        ImGui.Text("When P2 finds a gun, I get:");
+        if (ImGui.RadioButton("a different gun with the same ammo", mode == 0)) s_weaponReward = WeaponRewardMode.Alternate;
+        if (ImGui.RadioButton("the same gun", mode == 1)) s_weaponReward = WeaponRewardMode.Same;
+        if (ImGui.RadioButton("nothing", mode == 2)) s_weaponReward = WeaponRewardMode.Off;
+        ImGui.Separator();
+        ImGui.Text("Give to P2:");
+        lock (s_slotViewLock) {
+            foreach (var v in s_slotView) {
+                if (v.weapon) { if (ImGui.Button($"Give##w{v.index}")) { s_giveCount = 0; s_giveSlotRequest = v.index; } }
+                else {
+                    if (ImGui.Button($"1##a{v.index}")) { s_giveCount = 1; s_giveSlotRequest = v.index; }
+                    ImGui.SameLine();
+                    if (ImGui.Button($"Half##h{v.index}")) { s_giveCount = Math.Max(1, v.number / 2); s_giveSlotRequest = v.index; }
+                    ImGui.SameLine();
+                    if (ImGui.Button($"All##l{v.index}")) { s_giveCount = v.number; s_giveSlotRequest = v.index; }
+                }
+                ImGui.SameLine();
+                ImGui.Text($"{v.name}  x{v.number}");
+            }
+        }
+        ImGui.TreePop();
+    }
+
+    // Snapshot of my slots for the menu, refreshed on the game thread twice a second.
+    static readonly List<(int index, string name, int number, bool weapon)> s_slotView = new();
+    static readonly object s_slotViewLock = new();
+    static long s_lastSlotView;
+    static void RefreshSlotView(long now) {
+        if (now - s_lastSlotView < 500) return;
+        s_lastSlotView = now;
+        var list = new List<(int, string, int, bool)>();
+        try {
+            var inv = GetInventory();
+            if (inv != null) {
+                var slots = inv.Slots;
+                for (int i = 0; i < slots.Count; i++) {
+                    var s = slots[i];
+                    if (s == null || s.IsBlank) continue;
+                    list.Add((s.Index, SlotName(s), s.Number, s.IsWeapon));
+                }
+            }
+        } catch { }
+        lock (s_slotViewLock) { s_slotView.Clear(); s_slotView.AddRange(list); }
+    }
+
+    // Everything above that runs every frame, called from OnUpdate.
+    static void UpdateItems(long now) {
+        ReadLocalEquip();
+        RefreshSlotView(now);
+        int give = s_giveSlotRequest;
+        if (give >= 0) { s_giveSlotRequest = -1; if (s_role != Role.None) GiveFromSlot(give, s_giveCount); else Toast("Not connected"); }
+        if (s_role == Role.None) return;
+        PollHotkeys();
+        PumpEvents(now);
+        ScanForNewWeapons(now);
     }
 }

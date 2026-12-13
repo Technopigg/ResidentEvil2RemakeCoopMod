@@ -11,6 +11,13 @@
 //
 // The fake player walks in a 3 m circle around the game's player (or a fixed point until it knows where you are).
 // It echoes the game's own animation back, so the body copies whatever your character is doing.
+//
+// Keys while it runs (items, step 5):
+//   a  ask the game for ammo (like pressing F5 on the other PC)
+//   g  give the game 10 rounds for its equipped gun
+//   w  pretend FakePeer found a weapon (Matilda, WP0000) so the game gets a reward gun
+//   r  toggle refusing gifts (sends them back, to test the refund path)
+// FakePeer also answers the game's F5 ammo requests by sending what was asked for.
 
 using System;
 using System.Diagnostics;
@@ -20,8 +27,13 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 3; // keep in sync with CoopNet.cs
-    const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
+    const int ProtocolVersion = 4; // keep in sync with CoopNet.cs
+    const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5;
+    static uint nextEventId = 1;
+    static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
+    static int gameBullet;          // ammo item id of the game player's equipped gun
+    static bool refuseGifts;        // 'r' toggles: send every gift straight back, to test refunds
 
     static UdpClient udp;
     static IPEndPoint peer;
@@ -93,7 +105,7 @@ static class FakePeer {
                     x = h.x + 2f * (float)Math.Cos(h.yaw); y = h.y; z = h.z - 2f * (float)Math.Sin(h.yaw);
                     yaw = h.yaw; anim = h.anim;
                 }
-                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); });
+                Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); w.Write(gameBullet); });
 
                 if (now - lastPing >= 1000) {
                     lastPing = now;
@@ -110,6 +122,20 @@ static class FakePeer {
             } else if (now - lastPrint >= 2000) {
                 lastPrint = now;
                 Console.WriteLine("[waiting  ] no game has joined yet");
+            }
+            if (!Console.IsInputRedirected) {
+                while (Console.KeyAvailable) {
+                    var key = Console.ReadKey(true).KeyChar;
+                    IPEndPoint p2; lock (peerLock) p2 = peer;
+                    if (p2 == null) { Console.WriteLine("Not connected yet"); continue; }
+                    switch (char.ToLowerInvariant(key)) {
+                        case 'a': SendEvent(p2, EvAmmoRequest, w => { w.Write(gameBullet); w.Write(15); }); Console.WriteLine($"Asked the game for ammo item {gameBullet}"); break;
+                        case 'g': if (gameBullet == 0) { Console.WriteLine("Game has no gun equipped"); break; }
+                                  SendEvent(p2, EvItemGift, w => { w.Write((byte)0); w.Write(gameBullet); w.Write(10); w.Write(0); w.Write("ammo"); }); Console.WriteLine("Gave the game 10 rounds"); break;
+                        case 'w': SendEvent(p2, EvWeaponFound, w => { w.Write(1); w.Write("WP0000"); }); Console.WriteLine("Told the game we found WP0000"); break;
+                        case 'r': refuseGifts = !refuseGifts; Console.WriteLine("Refuse gifts: " + refuseGifts); break;
+                    }
+                }
             }
             Thread.Sleep(50); // 20 updates a second, same as the plugin
         }
@@ -129,6 +155,47 @@ static class FakePeer {
             udp.Send(buf, buf.Length, to);
         } catch (SocketException) { }
         catch (ObjectDisposedException) { }
+    }
+
+    // Reliable events: no resend bookkeeping here, just send three copies; the game drops duplicates.
+    static void SendEvent(IPEndPoint to, byte ev, Action<BinaryWriter> body) {
+        uint id = nextEventId++;
+        for (int i = 0; i < 3; i++) {
+            Send(to, w => { w.Write(MsgReliable); w.Write(id); w.Write(ev); body(w); });
+            Thread.Sleep(30);
+        }
+    }
+
+    static void HandleEvent(BinaryReader r, IPEndPoint src) {
+        byte ev = r.ReadByte();
+        switch (ev) {
+            case EvNotice: Console.WriteLine("Game says: " + r.ReadString()); break;
+            case EvItemGift: {
+                byte kind = r.ReadByte(); int id = r.ReadInt32(); int n = r.ReadInt32(); int bullet = r.ReadInt32(); string name = r.ReadString();
+                Console.WriteLine($"Game gave us {(kind == 1 ? "weapon" : "item")} {name} (id {id}) x{n}");
+                if (refuseGifts) {
+                    SendEvent(src, EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(n); w.Write(bullet); w.Write(name); });
+                    Console.WriteLine("  ...and sent it back (refuse mode)");
+                }
+                break;
+            }
+            case EvGiftRefused: {
+                r.ReadByte(); r.ReadInt32(); int n = r.ReadInt32(); r.ReadInt32(); string name = r.ReadString();
+                Console.WriteLine($"Game had no room and returned {name} x{n}");
+                break;
+            }
+            case EvAmmoRequest: {
+                int bullet = r.ReadInt32(); int want = r.ReadInt32();
+                Console.WriteLine($"Game asked for {want} of ammo item {bullet}; sending it");
+                SendEvent(src, EvItemGift, w => { w.Write((byte)0); w.Write(bullet); w.Write(want); w.Write(0); w.Write("ammo"); });
+                break;
+            }
+            case EvWeaponFound: {
+                int wt = r.ReadInt32(); string name = r.ReadString();
+                Console.WriteLine($"Game found weapon {name} ({wt})");
+                break;
+            }
+        }
     }
 
     static void ReceiveLoop() {
@@ -182,8 +249,17 @@ static class FakePeer {
                         r.Read(anim, 1, nl * 16);
                         echoAnim = anim;
                         lock (histLock) history.Enqueue((clock.ElapsedMilliseconds, rx, ry, rz, ryaw, anim));
+                        gameBullet = r.ReadInt32();
                         break;
                     }
+                    case MsgReliable: {
+                        uint id = r.ReadUInt32();
+                        Send(src, w => { w.Write(MsgAck); w.Write(id); });
+                        if (!seenEvents.Add(id)) break;
+                        HandleEvent(r, src);
+                        break;
+                    }
+                    case MsgAck: r.ReadUInt32(); break;
                     case MsgBye:
                         Console.WriteLine("Game disconnected");
                         connected = false; rHas = false;
