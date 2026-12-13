@@ -1,0 +1,18 @@
+# RE2 Remake co-op mod
+
+REFramework C# plugin for online co-op in Resident Evil 2 Remake (Game Pass build).
+
+## Setup (each PC)
+1. Install the .NET 10 SDK (x64). It includes the runtime REFramework needs.
+2. REFramework nightly `dinput8.dll` next to `re2.exe` in `...\RESIDENT EVIL 2\Content`.
+3. Extract `csharp-api.zip` from the same nightly release into `Content` (it adds `reframework\plugins\...`).
+4. Launch the game once so REFramework generates `reframework\plugins\managed\generated\*.dll`.
+
+## Working in Rider
+- Open `RE2CoopMod.sln`. If the game is not in `D:\Games\RESIDENT EVIL 2\Content`, change `GameDir` in `CoopMod.csproj`.
+- After the first game launch, reload the project so the generated game types (`app.ropeway.*`, `via.*`) resolve.
+- Build copies every `.cs` into `Content\reframework\plugins\source\`; REFramework recompiles it while the game runs.
+- REFramework compiles each `.cs` file on its own, so keep each plugin self-contained in one file for now.
+
+## Step 1: CoopHello.cs
+Logs the player's position to `Content\re2_framework_log.txt` once a second and shows it in the REFramework menu (Insert) under "Co-op Hello".
