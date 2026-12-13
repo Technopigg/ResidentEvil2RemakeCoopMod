@@ -1005,25 +1005,34 @@ public class CoopNet {
         int before = inv.getNumber(id);
         try { if (before > 0) inv.addSlotNumber(id, number); } catch { }
         int added = inv.getNumber(id) - before;
-        while (added < number) {
-            var empty = inv.getSlotEmpty();
-            if (empty == null) break;
-            int mid = inv.getNumber(id);
-            inv.setSlot(empty.Index, id, number - added, null, null);
-            int now = inv.getNumber(id);
-            if (now <= mid) break; // the game refused
-            added += now - mid;
+        try {
+            while (added < number) {
+                var empty = inv.getSlotEmpty();
+                if (empty == null) break;
+                int mid = inv.getNumber(id);
+                inv.setSlot(empty.Index, id, number - added, null, null);
+                int now = inv.getNumber(id);
+                if (now <= mid) break; // the game refused
+                added += now - mid;
+            }
+        } catch (Exception e) {
+            API.LogError("[CoopNet] AddItem: " + e.Message); // whatever didn't fit is sent back by the caller
         }
-        return added;
+        return Math.Max(0, inv.getNumber(id) - before);
     }
 
     static bool AddWeapon(int weaponType, int bulletId, int rounds) {
         var inv = GetInventory();
         if (inv == null) return false;
-        var empty = inv.getSlotEmpty();
-        if (empty == null) return false;
-        return inv.setSlot(empty.Index, (app.ropeway.EquipmentDefine.WeaponType)weaponType,
-                           (app.ropeway.EquipmentDefine.WeaponParts)0, (app.ropeway.gamemastering.Item.ID)bulletId, rounds, null);
+        try {
+            var empty = inv.getSlotEmpty();
+            if (empty == null) return false;
+            return inv.setSlot(empty.Index, (app.ropeway.EquipmentDefine.WeaponType)weaponType,
+                               (app.ropeway.EquipmentDefine.WeaponParts)0, (app.ropeway.gamemastering.Item.ID)bulletId, rounds, null);
+        } catch (Exception e) {
+            API.LogError("[CoopNet] AddWeapon: " + e.Message);
+            return false;
+        }
     }
 
     static bool HasWeapon(app.ropeway.survivor.Inventory inv, int weaponType) =>
