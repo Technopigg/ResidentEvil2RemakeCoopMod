@@ -1,5 +1,7 @@
 # RE2 Remake co-op mod
 
+**Playing with a friend on two PCs:** see [docs/two-pc-setup.md](docs/two-pc-setup.md).
+
 REFramework C# plugin for online co-op in Resident Evil 2 Remake (Game Pass build).
 
 ## Setup (each PC)
