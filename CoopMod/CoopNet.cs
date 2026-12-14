@@ -2155,9 +2155,9 @@ public class CoopNet {
         ImGui.InputInt("Count", ref s_testCount);
         if (ImGui.Button("Add to inventory")) s_testAction = 1;
         ImGui.SameLine(); if (ImGui.Button("Add to item box")) s_testAction = 2;
-        ImGui.SameLine(); if (ImGui.Button("Drop in front of me")) s_testAction = 3;
-        if (ImGui.Button("Drop a box of shotgun shells in front of me")) s_testAction = 4;
-        ImGui.SameLine(); if (ImGui.Button("Simulate picking up a partner-marked shell box")) s_testAction = 7;
+        // "Drop in front of me" (action 3) is hidden for the same reason.
+        // "Drop shells in front of me" (action 4) is hidden: moved boxes ended up floating ~20 m away and couldn't be picked up.
+        if (ImGui.Button("Simulate picking up a partner-marked shell box")) s_testAction = 7;
         if (ImGui.Button("Pretend P2 picked up this item (key item test)")) s_testAction = 5;
         ImGui.TextWrapped("Ids: 1-39 are ammo-type items, 40-66 healing and crafting, 67 and up key items (names show as the game's internal codes until added).");
         if (s_testStatus.Length > 0) ImGui.TextWrapped(s_testStatus);
