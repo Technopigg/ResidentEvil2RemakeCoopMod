@@ -101,7 +101,9 @@ The host plays the campaign's lead; joining ticks "I play the partner character"
 
   When one player finds a gun, the other gets their character's version. If the partner picks up the
   lead's gun in their own world, it is swapped for their version on the spot.
-- **Ammo conversion**: ammo for the other lead's guns that the partner picks up becomes ammo for their own
-  counterpart gun (shells to SMG rounds x10, magnum rounds to grenade rounds x1, fuel to needles x0.5:
-  first guesses, tune in play). Handgun ammo is shared and not converted.
+- **Ammo split**: while connected, about half of the world pickups of the lead's paired ammo become the
+  partner's counterpart ammo (shells to SMG rounds x10, magnum rounds to grenade rounds x1, fuel to
+  needles x0.5: first guesses, tune in play). Which pickups flip is decided from each pickup's GUID, so both
+  PCs flip the same ones. It applies to areas loaded after connecting, and both players need it on.
+  Handgun ammo is shared and not split. A gun picked up with ammo loaded still converts that ammo.
 - FakePeer looks like the other lead by default; add `leon` or `claire` to force one.

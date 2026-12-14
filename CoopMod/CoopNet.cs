@@ -1432,10 +1432,7 @@ public class CoopNet {
 
     // ---------------- ammo conversion ----------------
     // Ammo for the other lead's guns that I pick up becomes ammo for my counterpart guns.
-    static bool s_convertAmmo = true;
-    static readonly Dictionary<int, int> s_ammoCounts = new();
     static readonly Dictionary<int, int> s_expectedAmmo = new(); // gifts I'm about to receive, not pickups
-    static long s_lastAmmoScan;
 
     static void ConvertAmmo(int fromItem, int amount, app.ropeway.survivor.Inventory inv) {
         if (amount <= 0 || fromItem == 0) return;
@@ -1453,30 +1450,58 @@ public class CoopNet {
         }
     }
 
-    static void ScanAmmoPickups(long now) {
-        if (!s_playAsPartner || !s_convertAmmo || s_role == Role.None) { s_ammoCounts.Clear(); return; }
-        if (now - s_lastAmmoScan < 500) return;
-        s_lastAmmoScan = now;
-        var inv = GetInventory();
-        if (inv == null) { s_ammoCounts.Clear(); return; }
-        int other = 1 - MyCharacter();
+    // ---------------- ammo split ----------------
+    // The campaign only places ammo for the lead's guns. While a co-op session is on, every other
+    // pickup of a paired gun's ammo (chosen from the pickup's own GUID, so both PCs pick the same ones)
+    // is turned into the partner's counterpart ammo before the game spawns it. Roughly half the
+    // shotgun shell pickups become SMG ammo, and so on. Handgun ammo is shared, so it is left alone.
+    static bool s_splitAmmo = true;
+    static int s_splitDone, s_splitKept;
+    static Dictionary<int, (int to, float ratio)> s_splitMap;
+    static int s_splitMapLead = -1;
+
+    static Dictionary<int, (int to, float ratio)> SplitMap() {
+        int lead = ScenarioCharacter();
+        if (s_splitMap != null && s_splitMapLead == lead && s_splitMap.Count > 0) return s_splitMap;
+        var map = new Dictionary<int, (int, float)>();
         foreach (var p in s_gunPairs) {
-            int foreignGun = other == Leon ? p.leon : p.claire;
-            int myGun = other == Leon ? p.claire : p.leon;
-            int foreign = BulletItemForWeapon(foreignGun);
-            if (foreign == 0 || foreign == BulletItemForWeapon(myGun)) continue; // shared ammo: nothing to convert
-            int count = CountItem(inv, foreign);
-            if (s_ammoCounts.TryGetValue(foreign, out int last) && count > last) {
-                int picked = count - last;
-                if (s_expectedAmmo.TryGetValue(foreign, out int gift)) { int g = Math.Min(gift, picked); picked -= g; s_expectedAmmo[foreign] = gift - g; }
-                if (picked > 0) {
-                    inv.reduceSlot((app.ropeway.gamemastering.Item.ID)foreign, picked);
-                    ConvertAmmo(foreign, picked, inv);
-                    count = CountItem(inv, foreign);
-                }
-            }
-            s_ammoCounts[foreign] = count;
+            int leonAmmo = BulletItemForWeapon(p.leon), claireAmmo = BulletItemForWeapon(p.claire);
+            if (leonAmmo == 0 || claireAmmo == 0 || leonAmmo == claireAmmo) continue;
+            if (lead == Leon) map[leonAmmo] = (claireAmmo, p.ratio);
+            else map[claireAmmo] = (leonAmmo, 1f / p.ratio);
         }
+        s_splitMap = map; s_splitMapLead = lead;
+        return map;
+    }
+
+    // Same answer on both PCs for the same placed pickup.
+    static bool GoesToPartner(app.ropeway.item.ItemPositions ip) {
+        uint key;
+        try { key = ip.MyGuid.mData1; }
+        catch {
+            var pos = (ip as IObject).As<via.Component>().GameObject.Transform.Position;
+            key = (uint)((int)MathF.Round(pos.x * 10) * 73856093 ^ (int)MathF.Round(pos.y * 10) * 19349663 ^ (int)MathF.Round(pos.z * 10) * 83492791);
+        }
+        key ^= key >> 16; key *= 0x45d9f3b; key ^= key >> 16; // mix so neighbouring ids still alternate fairly
+        return (key & 1) == 1;
+    }
+
+    [MethodHook(typeof(app.ropeway.item.ItemPositions), nameof(app.ropeway.item.ItemPositions.createInitializeItem), MethodHookType.Pre, false)]
+    static PreHookResult OnCreateWorldItem(Span<ulong> args) {
+        try {
+            if (!s_splitAmmo || s_role == Role.None || args.Length < 2) return PreHookResult.Continue;
+            var mo = ManagedObject.ToManagedObject(args[1]);
+            if (mo == null) return PreHookResult.Continue;
+            var ip = (mo as IObject).As<app.ropeway.item.ItemPositions>();
+            int item = (int)ip.InitializeItemId;
+            if (!SplitMap().TryGetValue(item, out var to)) return PreHookResult.Continue;
+            if (!GoesToPartner(ip)) { s_splitKept++; return PreHookResult.Continue; }
+            int count = ip.InitializeCount;
+            ip.InitializeItemId = (app.ropeway.gamemastering.Item.ID)to.to;
+            ip.InitializeCount = Math.Max(1, (int)MathF.Round(count * to.ratio));
+            s_splitDone++;
+        } catch (Exception e) { API.LogError("[CoopNet] ammo split failed: " + e.Message); }
+        return PreHookResult.Continue;
     }
 
     static void DrawCharacterUI() {
@@ -1484,7 +1509,8 @@ public class CoopNet {
         int scen = ScenarioCharacter();
         ImGui.Text($"Campaign: {CharName(scen)}.  You play: {CharName(MyCharacter())}.  Partner looks like: {CharName(s_remoteAppearanceType)}");
         ImGui.Checkbox("I play the partner character (on automatically when you Join)", ref s_playAsPartner);
-        ImGui.Checkbox("Convert the other lead's ammo I pick up into mine", ref s_convertAmmo);
+        ImGui.Checkbox("Split ammo pickups: every other one is the partner's ammo (both PCs need this on)", ref s_splitAmmo);
+        ImGui.Text($"Ammo pickups this session: {s_splitDone} turned into partner ammo, {s_splitKept} kept. Applies to areas loaded after connecting.");
         if (s_charStatus.Length > 0) ImGui.Text(s_charStatus);
         ImGui.Text("Counterpart guns:");
         foreach (var p in s_gunPairs) ImGui.BulletText($"{p.label}  ammo x{p.ratio}");
@@ -1494,6 +1520,5 @@ public class CoopNet {
     static void UpdateCharacters(long now) {
         KeepSelfDressed(now);
         KeepGhostDressed();
-        ScanAmmoPickups(now);
     }
 }
