@@ -1050,8 +1050,15 @@ public class CoopNet {
         }
     }
 
-    static bool HasWeapon(app.ropeway.survivor.Inventory inv, int weaponType) =>
-        inv.getNumber((app.ropeway.EquipmentDefine.WeaponType)weaponType) > 0 || inv.getSlots((app.ropeway.EquipmentDefine.WeaponType)weaponType).Count > 0;
+    // Walks the real slots (getSlots/getNumber by weapon type said "yes" for guns the player didn't have).
+    static bool HasWeapon(app.ropeway.survivor.Inventory inv, int weaponType) {
+        var slots = inv.Slots;
+        for (int i = 0; i < slots.Count; i++) {
+            var s = slots[i];
+            if (s != null && !s.IsBlank && s.IsWeapon && (int)s.WeaponType == weaponType) return true;
+        }
+        return false;
+    }
 
     // First ammo item a weapon takes, from the game's own weapon table.
     static int BulletItemForWeapon(int weaponType) {
@@ -1237,7 +1244,7 @@ public class CoopNet {
                 var inv = GetInventory();
                 if (inv == null) break;
                 int reward = PickRewardWeapon(found, inv);
-                if (HasWeapon(inv, reward)) { Toast($"P2 found {name} (you already have yours)"); break; }
+                if (HasWeapon(inv, reward)) { Toast($"P2 found {name} (you already have your {WeaponName(reward)})"); break; }
                 int bullet = BulletItemForWeapon(reward);
                 s_weaponsFromPartner.Add(reward);
                 if (AddWeapon(reward, bullet, 0)) Toast($"P2 found {name}, you got {WeaponName(reward)}");
