@@ -193,11 +193,13 @@ aren't mapped.
   You get back a third of your max health.
 - If the timer runs out, or both of you are down, the hit lands for real and the game's own death plays.
 - How: pre-hooks on `HitPointController.checkDead` / `addDamage` and `SurvivorCondition.addDamageHitPoint`
-  lower a lethal hit to leave 1 HP, only for your own player.
+  lower a lethal hit to leave 1 HP, only for your own player; finishing moves that call
+  `SurvivorCondition.deadHitPoint` or `HitPointController.dead` directly are skipped and turned into a down.
 - Menu: Co-op Net > "Downed and revive" (on/off, bleed-out time, test buttons).
 - FakePeer: `d` FakePeer goes down (revive it in game), `l` picks the game's player up.
 - While down: your guns are put away (and kept away) so you can't aim or shoot, and re-equipped when you get up;
-  a large "toss" stagger knocks you to the floor and the animation is frozen once you land (menu: pose and
-  freeze delay); grabs and knockbacks are off (survivor restriction, Debug layer); enemies can't see you and
+  you play a lying-down animation found by name in your own motion banks (dead/down/crawl...; pick another
+  in the menu; full list in `%LOCALAPPDATA%\RE2Coop\player_motions.txt`) and hold its last frame, facing and
+  position locked; grabs and knockbacks are off (survivor restriction, Debug layer); enemies can't see you and
   keep dropping you from their hate lists, so they go for your partner.
 - FakePeer pretends to carry 60 rounds and answers F5 with up to half (`m` refills).

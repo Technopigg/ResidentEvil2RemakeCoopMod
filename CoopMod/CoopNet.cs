@@ -1581,7 +1581,8 @@ public class CoopNet {
     static ulong s_myHpAddr, s_myConditionAddr;
     static app.ropeway.survivor.SurvivorCondition s_myCondition;
     static long s_lastHpLookup;
-    static volatile int s_pendingDown; // set by hooks, handled on the next update
+    static volatile int s_pendingDown;
+    static volatile string s_clampLog; // set by hooks, handled on the next update
     static float s_reviveProgress, s_reviveDist = float.MaxValue;
     static long s_reviveLast;
     static int s_downCount, s_reviveCount;
@@ -1614,6 +1615,7 @@ public class CoopNet {
         if (dmg < hp) return false;
         args[index] = (ulong)(uint)Math.Max(0, hp - 1);
         s_pendingDown = 1;
+        s_clampLog = $"lethal hit of {dmg} with {hp} HP left, lowered to {hp - 1}";
         return true;
     }
 
@@ -1632,6 +1634,29 @@ public class CoopNet {
     [MethodHook(typeof(app.ropeway.survivor.SurvivorCondition), nameof(app.ropeway.survivor.SurvivorCondition.addDamageHitPoint), MethodHookType.Pre, false)]
     static PreHookResult OnSurvivorDamage(Span<ulong> args) {
         try { if (!s_unloaded && args.Length > 2 && args[1] == s_myConditionAddr && s_myConditionAddr != 0 && DownedActive()) ClampLethal(args, 2); } catch { }
+        return PreHookResult.Continue;
+    }
+
+    // Some deaths (a zombie's finishing bite, falls) skip the damage path and call these directly.
+    [MethodHook(typeof(app.ropeway.survivor.SurvivorCondition), nameof(app.ropeway.survivor.SurvivorCondition.deadHitPoint), MethodHookType.Pre, false)]
+    static PreHookResult OnDeadHitPoint(Span<ulong> args) {
+        try {
+            if (!s_unloaded && args.Length > 1 && args[1] == s_myConditionAddr && s_myConditionAddr != 0 && DownedActive()) {
+                s_pendingDown = 2; API.LogInfo("[CoopNet] caught deadHitPoint (finishing move): going down instead");
+                return PreHookResult.Skip;
+            }
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.HitPointController), nameof(app.ropeway.HitPointController.dead), MethodHookType.Pre, false)]
+    static PreHookResult OnHpDead(Span<ulong> args) {
+        try {
+            if (!s_unloaded && args.Length > 1 && args[1] == s_myHpAddr && s_myHpAddr != 0 && DownedActive()) {
+                s_pendingDown = 2; API.LogInfo("[CoopNet] caught HitPointController.dead: going down instead");
+                return PreHookResult.Skip;
+            }
+        } catch { }
         return PreHookResult.Continue;
     }
 
@@ -1682,11 +1707,13 @@ public class CoopNet {
 
     static void UpdateDowned(long now) {
         FindMyHitPoints(now);
-        if (s_pendingDown != 0) { s_pendingDown = 0; GoDown("lethal hit"); }
+        if (s_clampLog != null) { API.LogInfo("[CoopNet] " + s_clampLog); s_clampLog = null; }
+        if (s_pendingDown != 0) { int why = s_pendingDown; s_pendingDown = 0; GoDown(why == 2 ? "finishing move" : "lethal hit"); }
         if (!s_downed) return;
         if (s_role == Role.None || !s_remoteHasPlayer) { GetUp("partner gone", false); return; }
         if (s_partnerDowned) { BleedOut("You're both down"); return; }
         if (now > s_downedUntil) { BleedOut("Bled out"); return; }
+        if (s_replayDown) { s_replayDown = false; s_poseFrozen = false; PlayDownMotion(); }
         KeepDisarmed(now);
         UpdateDownPose(now);
         if (s_poseFreezeAt != 0 && !s_poseFrozen) return; // still falling: let the fall move you
@@ -1703,15 +1730,13 @@ public class CoopNet {
     // --- what being down looks and plays like ---
     // Guns: every equipped weapon is unequipped (and kept unequipped) so you can't aim or shoot;
     // the first one is equipped again when you get up.
-    // Pose: a large "toss" stagger knocks you to the floor (the game's own fall), then the body's
-    // animation is frozen once you're on the ground (s_downFreezeMs after the hit) so you stay down.
+    // Pose: see ScanPlayerMotions below (a lying-down motion from the player's own banks).
     // Your partner sees the same pose, since their copy of you mirrors your animation.
     // Grabs and knockbacks are switched off through the survivor restriction system while down.
     static readonly List<int> s_disarmedSlots = new();
     static long s_nextDisarm, s_poseFreezeAt, s_poseLogUntil, s_nextPoseLog;
     static bool s_poseFrozen, s_restricted;
     static int s_downPose = 1; // 0 stand, 1 knocked to the floor
-    static float s_downFreezeMs = 900f;
     static ManagedObject s_downRestriction;
     static _System.Type s_restrictType;
 
@@ -1741,21 +1766,74 @@ public class CoopNet {
 
     static via.motion.Motion MyMotion() => GetMotion(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
 
+    // Pose: setDamageAction throws in this build (log 13:50), so instead the mod looks through the
+    // player's own animation banks for a lying-down motion by name (dead / down / crawl ...),
+    // plays it, and holds its last frame while you're down. Position and facing are held too.
+    // The whole name list is written to %LOCALAPPDATA%\RE2Coop\player_motions.txt for tuning.
+    static readonly List<(uint bank, uint id, string name, float end)> s_downCandidates = new();
+    static int s_downChoice = -1;
+    static bool s_motionsScanned;
+    static uint s_preDownBank, s_preDownMotion;
+    static float s_downYawX, s_downYawY, s_downYawZ, s_downYawW;
+    static readonly string[] DownWords = { "dead", "death", "die", "down", "crawl", "lie", "lying", "faint", "collapse", "fall" };
+
+    static void ScanPlayerMotions() {
+        if (s_motionsScanned) return;
+        s_motionsScanned = true;
+        var all = new List<string>();
+        try {
+            var m = MyMotion(); if (m == null) { s_motionsScanned = false; return; }
+            var info = via.motion.MotionInfo.REFType.CreateInstance(0).Globalize().As<via.motion.MotionInfo>();
+            for (uint i = 0; i < m.getActiveMotionBankCount(); i++) {
+                var bank = m.getActiveMotionBank(i); if (bank == null) continue;
+                uint bid = bank.BankID;
+                uint n = m.getMotionCount(bid);
+                for (uint k = 0; k < n; k++) {
+                    try {
+                        if (!m.getMotionInfoByIndex(bid, k, info)) continue;
+                        string name = info.MotionName ?? ""; uint id = info.MotionID; float end = info.MotionEndFrame;
+                        all.Add($"{bid}\t{id}\t{end:F0}\t{name}");
+                        string low = name.ToLowerInvariant();
+                        int rank = Array.FindIndex(DownWords, w => low.Contains(w));
+                        if (rank >= 0) s_downCandidates.Add((bid, id, name, end));
+                    } catch { }
+                }
+            }
+            // best guesses first: "dead"/"death" before "down"/"fall" and so on
+            s_downCandidates.Sort((x, y) => Rank(x.name).CompareTo(Rank(y.name)));
+            if (s_downChoice < 0 && s_downCandidates.Count > 0) s_downChoice = 0;
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RE2Coop");
+            Directory.CreateDirectory(dir);
+            File.WriteAllLines(Path.Combine(dir, "player_motions.txt"), all);
+            API.LogInfo($"[CoopNet] player motions: {all.Count} listed, {s_downCandidates.Count} look like lying down; using {(s_downChoice >= 0 ? s_downCandidates[s_downChoice].name : "none (standing)")}");
+            foreach (var c in s_downCandidates) API.LogInfo($"[CoopNet]   down candidate: bank {c.bank} motion {c.id} end {c.end:F0} {c.name}");
+        } catch (Exception e) { API.LogInfo("[CoopNet] motion scan failed: " + e.Message); }
+    }
+    static int Rank(string name) { string low = name.ToLowerInvariant(); int r = Array.FindIndex(DownWords, w => low.Contains(w)); return r < 0 ? 99 : r; }
+
     static void KnockDown() {
         long now = s_clock.ElapsedMilliseconds;
         s_poseFrozen = false;
         s_poseLogUntil = now + 2500;
-        if (s_downPose == 1) {
-            try {
-                var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
-                var f = player.Transform.Rotation; // fall backwards: push from the front
-                float yaw = YawFromQuat(f.x, f.y, f.z, f.w);
-                s_myCondition?.setDamageAction(app.ropeway.SurvivorDefine.Damage.Type.TossLarge, Vec(-MathF.Sin(yaw), 0f, -MathF.Cos(yaw)), false, (app.ropeway.EnemyDefine.KindID)0);
-                s_poseFreezeAt = now + (long)s_downFreezeMs;
-                API.LogInfo("[CoopNet] downed: knocked to the floor");
-            } catch (Exception e) { API.LogInfo("[CoopNet] knock-down failed: " + e.Message); s_poseFreezeAt = 0; }
-        } else s_poseFreezeAt = 0;
-        if (s_poseFreezeAt == 0) Restrict(true);
+        try {
+            var t = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer?.Transform;
+            if (t != null) { var q = t.Rotation; s_downYawX = q.x; s_downYawY = q.y; s_downYawZ = q.z; s_downYawW = q.w; }
+            var l = MyMotion()?.getLayer(0);
+            if (l != null) { s_preDownBank = l.MotionBankID; s_preDownMotion = l.MotionID; }
+        } catch { }
+        Restrict(true);
+        if (s_downPose == 1) { ScanPlayerMotions(); PlayDownMotion(); }
+    }
+
+    static void PlayDownMotion() {
+        if (s_downChoice < 0 || s_downChoice >= s_downCandidates.Count) return;
+        var c = s_downCandidates[s_downChoice];
+        try {
+            var l = MyMotion()?.getLayer(0); if (l == null) return;
+            l.changeMotion(c.bank, c.id, 0f); l.Speed = 1f;
+            s_poseFreezeAt = s_clock.ElapsedMilliseconds + 100; // then hold once it reaches its end
+            API.LogInfo($"[CoopNet] downed: playing {c.name} (bank {c.bank} motion {c.id})");
+        } catch (Exception e) { API.LogInfo("[CoopNet] down motion failed: " + e.Message); }
     }
 
     static void UpdateDownPose(long now) {
@@ -1763,16 +1841,38 @@ public class CoopNet {
             s_nextPoseLog = now + 200;
             try { var l = MyMotion()?.getLayer(0); if (l != null) API.LogInfo($"[CoopNet] downed pose: bank {l.MotionBankID} motion {l.MotionID} frame {l.Frame:F0} speed {l.Speed:F2}"); } catch { }
         }
-        if (s_poseFreezeAt != 0 && now >= s_poseFreezeAt && !s_poseFrozen) {
-            s_poseFrozen = true; Restrict(true);
-            try { var p = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer?.Transform.Position; if (p != null) { s_downX = p.x; s_downY = p.y; s_downZ = p.z; } } catch { }
-        }
-        if (s_poseFrozen) {
-            try {
-                var m = MyMotion();
-                if (m != null) for (uint i = 0; i < m.getLayerCount(); i++) { var l = m.getLayer(i); if (l != null && l.Speed != 0f) l.Speed = 0f; }
-            } catch { }
-        }
+        try { // keep facing where you fell
+            var t = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer?.Transform;
+            if (t != null) { var q = t.Rotation; if (MathF.Abs(q.y - s_downYawY) + MathF.Abs(q.w - s_downYawW) > 0.001f) { q.x = s_downYawX; q.y = s_downYawY; q.z = s_downYawZ; q.w = s_downYawW; t.Rotation = q; } }
+        } catch { }
+        if (s_downPose != 1 || s_downChoice < 0 || s_downChoice >= s_downCandidates.Count || now < s_poseFreezeAt) return;
+        var c = s_downCandidates[s_downChoice];
+        try {
+            var l = MyMotion()?.getLayer(0); if (l == null) return;
+            if (l.MotionBankID != c.bank || l.MotionID != c.id) { // the game switched it back (idle, stagger): put it back at the end
+                l.changeMotion(c.bank, c.id, MathF.Max(0f, c.end - 1f)); l.Speed = 0f; s_poseFrozen = true; return;
+            }
+            if (!s_poseFrozen && l.Frame >= c.end - 2f) { l.Speed = 0f; s_poseFrozen = true; }
+            else if (s_poseFrozen && l.Speed != 0f) l.Speed = 0f;
+        } catch { }
+    }
+
+    static void UndoDownPose() {
+        s_poseFreezeAt = 0;
+        bool wasFrozen = s_poseFrozen; s_poseFrozen = false;
+        try {
+            var l = MyMotion()?.getLayer(0);
+            if (l != null) {
+                l.Speed = 1f;
+                if (s_downPose == 1 && s_preDownBank != 0 && wasFrozen) l.changeMotion(s_preDownBank, s_preDownMotion, 0f); // straight back to standing
+            }
+        } catch { }
+        Restrict(false);
+        try {
+            var inv = GetInventory();
+            if (inv != null && s_disarmedSlots.Count > 0) inv.equipSlot(s_disarmedSlots[0]);
+        } catch { }
+        s_disarmedSlots.Clear();
     }
 
     static void Restrict(bool on) {
@@ -1794,20 +1894,6 @@ public class CoopNet {
                 col.unregister(app.ropeway.SurvivorDefine.Restriction.Layer.Debug); col.apply(); s_restricted = false;
             }
         } catch (Exception e) { API.LogInfo("[CoopNet] restriction failed: " + e.Message); }
-    }
-
-    static void UndoDownPose() {
-        s_poseFreezeAt = 0;
-        if (s_poseFrozen) {
-            s_poseFrozen = false;
-            try { var m = MyMotion(); if (m != null) for (uint i = 0; i < m.getLayerCount(); i++) { var l = m.getLayer(i); if (l != null) l.Speed = 1f; } } catch { }
-        }
-        Restrict(false);
-        try {
-            var inv = GetInventory();
-            if (inv != null && s_disarmedSlots.Count > 0) inv.equipSlot(s_disarmedSlots[0]);
-        } catch { }
-        s_disarmedSlots.Clear();
     }
 
     static void PartnerDownedChanged(byte state) {
@@ -1857,13 +1943,19 @@ public class CoopNet {
         ImGui.Text("Down pose:"); ImGui.SameLine();
         if (ImGui.RadioButton("on the floor", s_downPose == 1)) s_downPose = 1; ImGui.SameLine();
         if (ImGui.RadioButton("standing", s_downPose == 0)) s_downPose = 0;
-        ImGui.SliderFloat("Freeze the fall after (ms)", ref s_downFreezeMs, 200f, 2500f, "%.0f");
+        if (s_downCandidates.Count > 0) {
+            ImGui.Text($"Lying-down animation: {(s_downChoice >= 0 ? s_downCandidates[s_downChoice].name : "none")}  ({s_downChoice + 1}/{s_downCandidates.Count})");
+            if (ImGui.Button("< Prev##dm")) { s_downChoice = (s_downChoice + s_downCandidates.Count - 1) % s_downCandidates.Count; s_replayDown = true; }
+            ImGui.SameLine();
+            if (ImGui.Button("Next >##dm")) { s_downChoice = (s_downChoice + 1) % s_downCandidates.Count; s_replayDown = true; }
+            ImGui.SameLine(); ImGui.Text("(while down, shows it straight away)");
+        } else ImGui.Text("Lying-down animation: found the first time you go down");
         if (ImGui.Button("Test: go down now")) s_pendingDown = 1;
         ImGui.SameLine();
         if (ImGui.Button("Test: get up")) s_testGetUp = true;
         ImGui.TreePop();
     }
-    static volatile bool s_testGetUp;
+    static volatile bool s_testGetUp, s_replayDown;
 
     // ---------------- menu ----------------
     static void DrawItemsUI() {
