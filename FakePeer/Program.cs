@@ -333,6 +333,7 @@ FakePeer debug commands (click this window, then press a key):
             case EvRevive:
                 r.ReadSingle(); r.ReadSingle(); r.ReadSingle();
                 Console.WriteLine(fakeOut ? "The game brought FakePeer back (used a healing item)" : "The game picked FakePeer back up");
+                if (fakeOut) followSet = false; // brought back: appear right next to the game's player, no walking over
                 fakeDowned = false; fakeOut = false;
                 break;
             case EvItemGift: {

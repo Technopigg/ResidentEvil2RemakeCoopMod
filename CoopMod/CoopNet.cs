@@ -132,7 +132,7 @@ public class CoopNet {
         if (!s_remoteHasPlayer) { s_smValid = false; return; }
         float tx = s_remoteX, ty = s_remoteY, tz = s_remoteZ;
         float dx = tx - s_smX, dy = ty - s_smY, dz = tz - s_smZ;
-        if (!s_smValid || dx * dx + dy * dy + dz * dz > 25f) { // first sample or a jump over 5 m: snap
+        if (!s_smValid || dx * dx + dy * dy + dz * dz > 25f || s_lastUpdateMs < s_snapGhostUntil) { // first sample, a jump over 5 m, or just revived: snap
             s_smX = tx; s_smY = ty; s_smZ = tz; s_smYaw = s_remoteYaw; s_smValid = true; return;
         }
         float a = 1f - MathF.Exp(-dt * 15f);
@@ -1929,8 +1929,13 @@ public class CoopNet {
         } catch { return false; }
     }
 
+    // When P2 comes back (revived or brought back) their body appears at the new spot, no sliding.
+    static long s_snapGhostUntil;
+    static void SnapGhostForAWhile() => s_snapGhostUntil = s_clock.ElapsedMilliseconds + 1500;
+
     static void PartnerDownedChanged(byte state) {
         bool was = s_partnerDowned, wasOut = s_partnerOut;
+        if (state == 0 && (was || wasOut)) SnapGhostForAWhile();
         s_partnerDowned = state == 1;
         s_partnerOut = state == 3;
         s_reviveProgress = 0f;
@@ -2101,6 +2106,7 @@ public class CoopNet {
             Toast($"Used {bestName} to bring P2 back");
         } else Toast("Bringing P2 back");
         s_partnerOut = false;
+        SnapGhostForAWhile();
         s_reviveCount++;
         SendEvent(EvRevive, w => { w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ); });
     }
