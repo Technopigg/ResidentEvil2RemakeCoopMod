@@ -2403,14 +2403,42 @@ public class CoopNet {
     // If that still doesn't make them fall, an opt-in fallback hides them 4 s later.
     static readonly Dictionary<Guid, long> s_killCheck = new();
     static bool s_hideStuckKills = false; // fallback, off unless the death path doesn't work
-    // dead() throws inside the game (log 2026-12-14), and HP 0 alone leaves the zombie standing.
-    // So hand the enemy a fatal hit the way a bullet does: a DamageInfo with IsKill into its own
-    // HitController_OnHitDamage, which runs the death reaction (fall over, ragdoll, stop attacking).
+    // dead() throws inside the game (log 2026-12-14), HP 0 alone leaves the zombie standing, and a
+    // home-made DamageInfo passed straight to EnemyController.HitController_OnHitDamage did nothing
+    // (HP unchanged, log 13:13). Next try: the enemy's own HitController.callbackDamageHit, which
+    // fires every listener a real bullet fires (HP, flinch/death reaction), fed with a copy of a
+    // real hit captured from your own shots (OnRealHit) so all the fields a bullet sets are filled.
+    static ManagedObject s_hitTemplate;
+    static int s_hitsSeen;
+    static bool s_replayingHit;
+
+    [MethodHook(typeof(app.ropeway.EnemyController), nameof(app.ropeway.EnemyController.HitController_OnHitDamage), MethodHookType.Pre, false)]
+    static PreHookResult OnRealHit(Span<ulong> args) {
+        try {
+            if (s_unloaded || s_replayingHit || args.Length < 3 || args[2] == 0 || !ManagedObject.IsManagedObject(args[2])) return PreHookResult.Continue;
+            var src = ManagedObject.ToManagedObject(args[2]);
+            var info = src.As<app.Collision.HitController.DamageInfo>();
+            if (s_hitTemplate == null) {
+                var t = app.Collision.HitController.DamageInfo.REFType.CreateInstance(0).Globalize();
+                t.As<app.Collision.HitController.DamageInfo>().copy(info);
+                s_hitTemplate = t;
+            }
+            if (s_hitsSeen++ < 3) {
+                string owner = "?", weapon = "?";
+                try { owner = info.AttackOwnerObject?.Name ?? "none"; } catch { }
+                try { weapon = info.WeaponGameObject?.Name ?? "none"; } catch { }
+                API.LogInfo($"[CoopNet] real hit seen: damage {info.Damage} (orig {info.OriginalDamage}), kill {info.IsKill}, wince {info.Wince}, owner {owner}, weapon {weapon}; kept as the pattern for P2's kills");
+            }
+        } catch (Exception e) { API.LogInfo("[CoopNet] real hit capture failed: " + e.Message); }
+        return PreHookResult.Continue;
+    }
+
     static void KillEnemy(Guid id, LocalEnemy le, int hpNow) {
         var steps = new List<string>();
+        int before = -1; try { before = le.Hp.CurrentHitPoint; } catch { }
         try {
             var di = app.Collision.HitController.DamageInfo.REFType.CreateInstance(0).As<app.Collision.HitController.DamageInfo>();
-            di.clear();
+            if (s_hitTemplate != null) di.copy(s_hitTemplate.As<app.Collision.HitController.DamageInfo>()); else di.clear();
             int dmg = Math.Max(hpNow, 1) + 1000;
             di.OriginalDamage = dmg; di.Damage = dmg; di.DamageRatio = 1f; di.IsKill = true;
             var me = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
@@ -2419,11 +2447,18 @@ public class CoopNet {
                 var a = from.Transform.Position; var b = le.Go.Transform.Position;
                 float dx = b.x - a.x, dz = b.z - a.z, l = MathF.Max(0.01f, MathF.Sqrt(dx * dx + dz * dz));
                 di.DamageDir = Vec(dx / l, 0f, dz / l);
-                di.AttackOwnerObject = me ?? from;
+                if (me != null) di.AttackOwnerObject = me;
             }
-            le.Ctrl.HitController_OnHitDamage(di);
-            steps.Add($"fatal hit ({dmg})");
-        } catch (Exception e) { steps.Add("fatal hit failed: " + e.Message); }
+            steps.Add(s_hitTemplate != null ? "using a real hit as pattern" : "no real hit seen yet (shoot any zombie once first)");
+            s_replayingHit = true;
+            try {
+                var hc = le.Ctrl.HitController;
+                if (hc != null) { hc.callbackDamageHit(di); steps.Add("HitController.callbackDamageHit"); }
+                int mid = -1; try { mid = le.Hp.CurrentHitPoint; } catch { }
+                steps.Add($"hp {before} -> {mid}");
+                if (hc == null || mid == before) { le.Ctrl.HitController_OnHitDamage(di); int m2 = -1; try { m2 = le.Hp.CurrentHitPoint; } catch { } steps.Add($"OnHitDamage: hp -> {m2}"); }
+            } finally { s_replayingHit = false; }
+        } catch (Exception e) { steps.Add("fatal hit failed: " + e.Message); s_replayingHit = false; }
         int left = -1; try { left = le.Hp.CurrentHitPoint; } catch { }
         if (left > 0) { try { le.Hp.addDamage(left); steps.Add($"hp {left} -> 0 by addDamage"); } catch (Exception e) { steps.Add("addDamage failed: " + e.Message); } }
         bool live = true; try { live = le.Ctrl.IsLive; } catch { }

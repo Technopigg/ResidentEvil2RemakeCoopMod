@@ -161,7 +161,7 @@ aren't mapped.
   `isThroughSight` + `EnemyHateController.attention`). Hearing and touch stay normal. Toggle in the menu.
 - Mid-game spawns: enemies that spawn from triggers can get different ids on each PC. Each enemy carries its
   `KindID`, and an unknown id is paired with your nearest unclaimed enemy of the same kind within 4 m.
-- Kills from the partner are delivered as a fatal hit (`DamageInfo` with `IsKill` into `HitController_OnHitDamage`), so the zombie runs its normal death; `dead()` throws inside the game.
+- Kills from the partner: a copy of a real bullet hit (captured from your own shots) with `IsKill` and lethal damage, fired through the enemy's `HitController.callbackDamageHit` so every hit listener runs. `dead()` throws inside the game, and HP 0 alone leaves zombies idle.
 - FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m, `t` claims it like a
   nearer partner (press again to let go), `u` halves its health under a different id (pairing test).
 
