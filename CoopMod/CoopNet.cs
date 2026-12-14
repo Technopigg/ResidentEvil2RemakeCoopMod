@@ -2277,6 +2277,7 @@ public class CoopNet {
             lock (s_enemyInLock) { incoming = s_enemyIn; s_enemyIn = null; }
             if (incoming != null) ApplyEnemies(incoming);
             if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
+            CheckStuckKills(now);
             s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's.  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}";
         } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
     }
@@ -2324,7 +2325,7 @@ public class CoopNet {
                     int mine = hp.CurrentHitPoint;
                     if (e.Hp < mine) {
                         int dmg = mine - Math.Max(0, e.Hp);
-                        if (e.Hp <= 0) { hp.addDamage(mine); if (hp.IsLive) try { le.Ctrl.applyDead(); } catch { } }
+                        if (e.Hp <= 0) KillEnemy(e.Id, le, mine);
                         else hp.addDamage(dmg);
                         s_enemyDamageApplied++;
                     }
@@ -2347,9 +2348,35 @@ public class CoopNet {
         s_enemyMatched = matched;
     }
 
+    // Setting HP to 0 alone left zombies standing idle and harmless (the death animation never ran),
+    // so a remote kill goes through the controller's own death path: damage to 0, dead(), applyDead().
+    // If that still doesn't make them fall, an opt-in fallback hides them 4 s later.
+    static readonly Dictionary<Guid, long> s_killCheck = new();
+    static bool s_hideStuckKills = false; // fallback, off unless the death path doesn't work
+    static void KillEnemy(Guid id, LocalEnemy le, int hpNow) {
+        var steps = new List<string>();
+        try { le.Hp.addDamage(hpNow); steps.Add("hp 0"); } catch (Exception e) { steps.Add("addDamage failed: " + e.Message); }
+        try { le.Ctrl.dead(app.ropeway.EquipmentDefine.WeaponCategory.Handgun); steps.Add("dead()"); } catch (Exception e) { steps.Add("dead failed: " + e.Message); }
+        try { le.Ctrl.applyDead(); steps.Add("applyDead()"); } catch (Exception e) { steps.Add("applyDead failed: " + e.Message); }
+        bool live = true; try { live = le.Ctrl.IsLive; } catch { }
+        API.LogInfo($"[CoopNet] P2 killed enemy {id.ToString().Substring(0, 8)}: {string.Join(", ", steps)}; game says alive={live}");
+        s_killCheck[id] = s_clock.ElapsedMilliseconds + 4000;
+    }
+
+    static void CheckStuckKills(long now) {
+        if (s_killCheck.Count == 0) return;
+        foreach (var kv in new Dictionary<Guid, long>(s_killCheck)) {
+            if (now < kv.Value) continue;
+            s_killCheck.Remove(kv.Key);
+            if (!s_hideStuckKills || !s_enemies.TryGetValue(kv.Key, out var le)) continue;
+            try { le.Go.DrawSelf = false; le.Go.UpdateSelf = false; API.LogInfo($"[CoopNet] enemy {kv.Key.ToString().Substring(0, 8)} killed by P2 hidden (fallback option)"); } catch { }
+        }
+    }
+
     static void DrawEnemyUI() {
         if (!ImGui.TreeNode("Enemies (step 9)")) return;
         ImGui.Checkbox("Sync enemies (same zombies, health and positions on both PCs)", ref s_syncEnemies);
+        ImGui.Checkbox("Fallback: make zombies P2 kills disappear after 4 s (use if they don't fall over)", ref s_hideStuckKills);
         ImGui.TextWrapped(s_enemyStatus);
         ImGui.Text($"Enemy packets from P2: {s_enemyPacketsIn}");
         ImGui.TreePop();
