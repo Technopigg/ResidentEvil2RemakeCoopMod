@@ -138,6 +138,7 @@ public class CoopNet {
     // Project the remote player into screen space on the game thread, after the camera has moved.
     [Callback(typeof(BeginRendering), CallbackType.Pre)]
     public static void OnBeginRendering() {
+        UpdateTradePrompt();
         s_markerOnScreen = false;
         if (!s_showMarker || !s_smValid) return;
         try {
@@ -172,6 +173,7 @@ public class CoopNet {
     // Draw the marker on top of the game every frame, menu open or not.
     [Callback(typeof(ImGuiRender), CallbackType.Pre)]
     public static void OnImGuiRender() {
+        DrawTrade();
         if (!s_markerOnScreen) return;
         var size = ImGui.GetIO().DisplaySize;
         var p = new System.Numerics.Vector2((s_markerNdcX + 1f) * 0.5f * size.X, (1f - s_markerNdcY) * 0.5f * size.Y);
@@ -1407,9 +1409,127 @@ public class CoopNet {
         s_f5Down = f5; s_f6Down = f6;
         bool f7 = focused && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
         bool f8 = focused && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        PollTradeKeys(focused);
         if (f7 && !s_f7Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(true); else AnswerGift(true); }
         if (f8 && !s_f8Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(false); else AnswerGift(false); }
         s_f7Down = f7; s_f8Down = f8;
+    }
+
+    // ---------------- Trade: look at your partner up close and press interact ----------------
+    // The game's own interact prompts come from gimmick objects (collision volume + message-table
+    // text) placed in the level; the partner body is a bare cutscene actor with none of that, so
+    // this draws a look-alike prompt instead and reads the interact button itself:
+    // keyboard E, or A on an Xbox pad. The trade panel is driven with arrows/Enter/Backspace or
+    // the pad's D-pad/A/B, so the mouse and the REFramework menu aren't needed.
+    static bool s_tradeEnabled = true, s_tradePrompt, s_tradeOpen, s_padUsed;
+    static float s_tradeNdcX, s_tradeNdcY;
+    static int s_tradeSel, s_tradeAmount; // amount: 0 = 1, 1 = half, 2 = all
+    static readonly string[] TradeAmounts = { "1", "Half", "All" };
+    static ushort s_padPrev; static bool s_kE, s_kEnter, s_kUp, s_kDown, s_kLeft, s_kRight, s_kBack;
+    static bool s_xinputMissing;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct XInputState { public uint Packet; public ushort Buttons; public byte LT, RT; public short LX, LY, RX, RY; }
+    [System.Runtime.InteropServices.DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")] static extern uint XInputGetState(uint user, out XInputState state);
+    const ushort PadUp = 0x1, PadDown = 0x2, PadLeft = 0x4, PadRight = 0x8, PadA = 0x1000, PadB = 0x2000;
+
+    static void UpdateTradePrompt() {
+        s_tradePrompt = false;
+        if (!s_tradeEnabled || s_role == Role.None || !s_smValid || !s_localHasPlayer || s_inCutscene) { s_tradeOpen = false; return; }
+        float dx = s_smX - s_localX, dy = s_smY - s_localY, dz = s_smZ - s_localZ;
+        float d = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+        float range = s_giveRange > 0f ? s_giveRange : 3f;
+        if (d > range) { if (s_tradeOpen) { s_tradeOpen = false; Toast("Walked away, trade closed"); } return; }
+        try {
+            var cam = via.SceneManager.MainView?.PrimaryCamera;
+            if (cam == null) return;
+            var m = cam.ViewProjMatrix;
+            float x = s_smX, y = s_smY + 1.2f, z = s_smZ, cx, cy, cw;
+            if (!s_columnMajor) {
+                cx = x * m.m00 + y * m.m10 + z * m.m20 + m.m30; cy = x * m.m01 + y * m.m11 + z * m.m21 + m.m31; cw = x * m.m03 + y * m.m13 + z * m.m23 + m.m33;
+            } else {
+                cx = m.m00 * x + m.m01 * y + m.m02 * z + m.m03; cy = m.m10 * x + m.m11 * y + m.m12 * z + m.m13; cw = m.m30 * x + m.m31 * y + m.m32 * z + m.m33;
+            }
+            if (cw <= 0.001f) return;
+            s_tradeNdcX = cx / cw; s_tradeNdcY = cy / cw;
+            // "highlighted": roughly in the middle of the screen, like the game's own prompts
+            s_tradePrompt = MathF.Abs(s_tradeNdcX) < 0.45f && MathF.Abs(s_tradeNdcY) < 0.8f;
+        } catch { }
+    }
+
+    static bool Pressed(int vk, ref bool was, bool focused) {
+        bool down = focused && (GetAsyncKeyState(vk) & 0x8000) != 0;
+        bool hit = down && !was; was = down; return hit;
+    }
+
+    static void PollTradeKeys(bool focused) {
+        ushort pad = 0;
+        if (!s_xinputMissing && focused) {
+            try { if (XInputGetState(0, out var st) == 0) pad = st.Buttons; } catch { s_xinputMissing = true; }
+        }
+        ushort padHit = (ushort)(pad & ~s_padPrev); s_padPrev = pad;
+        if (padHit != 0) s_padUsed = true;
+        bool e = Pressed(0x45, ref s_kE, focused), enter = Pressed(0x0D, ref s_kEnter, focused);
+        bool up = Pressed(0x26, ref s_kUp, focused), down = Pressed(0x28, ref s_kDown, focused);
+        bool left = Pressed(0x25, ref s_kLeft, focused), right = Pressed(0x27, ref s_kRight, focused);
+        bool back = Pressed(0x08, ref s_kBack, focused);
+        if (e || enter || up || down || back) s_padUsed = false;
+        if (!s_tradeOpen) {
+            if (s_tradePrompt && (e || (padHit & PadA) != 0)) { s_tradeOpen = true; s_tradeSel = 0; }
+            return;
+        }
+        int rows = 2; lock (s_slotViewLock) rows += s_slotView.Count;
+        if (up || (padHit & PadUp) != 0) s_tradeSel = (s_tradeSel + rows - 1) % rows;
+        if (down || (padHit & PadDown) != 0) s_tradeSel = (s_tradeSel + 1) % rows;
+        if (left || (padHit & PadLeft) != 0) s_tradeAmount = (s_tradeAmount + 2) % 3;
+        if (right || (padHit & PadRight) != 0) s_tradeAmount = (s_tradeAmount + 1) % 3;
+        if (back || e || (padHit & PadB) != 0) { s_tradeOpen = false; return; }
+        if (enter || (padHit & PadA) != 0) TradeAct();
+    }
+
+    static void TradeAct() {
+        if (s_tradeSel == 0) { RequestAmmo(); return; }
+        if (s_tradeSel == 1) { GiveAmmoToPartner(s_remoteMainBullet, AmmoAskAmount, false); return; }
+        (int index, string name, int number, bool weapon) v;
+        lock (s_slotViewLock) { if (s_tradeSel - 2 >= s_slotView.Count) return; v = s_slotView[s_tradeSel - 2]; }
+        s_giveCount = v.weapon ? 0 : s_tradeAmount == 0 ? 1 : s_tradeAmount == 1 ? Math.Max(1, v.number / 2) : v.number;
+        s_giveSlotRequest = v.index; // done on the game thread next update, same as the menu's Give buttons
+    }
+
+    static void DrawTrade() {
+        if (!s_tradePrompt && !s_tradeOpen) return;
+        var dl = ImGui.GetBackgroundDrawList();
+        var size = ImGui.GetIO().DisplaySize;
+        uint white = ImGui.GetColorU32(new System.Numerics.Vector4(1f, 1f, 1f, 1f));
+        uint dim = ImGui.GetColorU32(new System.Numerics.Vector4(0.75f, 0.75f, 0.75f, 1f));
+        uint bg = ImGui.GetColorU32(new System.Numerics.Vector4(0f, 0f, 0f, 0.7f));
+        uint sel = ImGui.GetColorU32(new System.Numerics.Vector4(0.85f, 0.65f, 0.2f, 0.85f));
+        string key = s_padUsed ? "A" : "E";
+        if (!s_tradeOpen) {
+            // look-alike of the game's interact prompt: a key in a ring, then the action
+            var p = new System.Numerics.Vector2((s_tradeNdcX + 1f) * 0.5f * size.X, (1f - s_tradeNdcY) * 0.5f * size.Y);
+            dl.AddCircleFilled(p, 15f, bg);
+            dl.AddCircle(p, 15f, white, 0, 2f);
+            dl.AddText(new System.Numerics.Vector2(p.X - 4f, p.Y - 7f), white, key);
+            dl.AddRectFilled(new System.Numerics.Vector2(p.X + 20f, p.Y - 11f), new System.Numerics.Vector2(p.X + 82f, p.Y + 11f), bg);
+            dl.AddText(new System.Numerics.Vector2(p.X + 28f, p.Y - 7f), white, "Trade");
+            return;
+        }
+        var rows = new List<string> { "Ask P2 for ammo", "Send P2 ammo for their gun" };
+        lock (s_slotViewLock) foreach (var v in s_slotView)
+            rows.Add(v.weapon ? $"Give {v.name}" : $"Give {v.name}  (have {v.number})");
+        if (s_tradeSel >= rows.Count) s_tradeSel = rows.Count - 1;
+        float w = 380f, lh = 22f, x = size.X * 0.62f, y = size.Y * 0.25f;
+        float h = 64f + rows.Count * lh;
+        dl.AddRectFilled(new System.Numerics.Vector2(x, y), new System.Numerics.Vector2(x + w, y + h), bg);
+        dl.AddText(new System.Numerics.Vector2(x + 12f, y + 8f), white, $"Trade with P2        amount: < {TradeAmounts[s_tradeAmount]} >");
+        for (int i = 0; i < rows.Count; i++) {
+            float ry = y + 32f + i * lh;
+            if (i == s_tradeSel) dl.AddRectFilled(new System.Numerics.Vector2(x + 6f, ry - 2f), new System.Numerics.Vector2(x + w - 6f, ry + lh - 4f), sel);
+            dl.AddText(new System.Numerics.Vector2(x + 14f, ry), i == s_tradeSel ? white : dim, rows[i]);
+        }
+        string help = s_padUsed ? "D-pad: choose / amount    A: do it    B: close" : "Arrows: choose / amount    Enter: do it    Backspace or E: close";
+        dl.AddText(new System.Numerics.Vector2(x + 12f, y + h - 24f), dim, help);
     }
 
     // ---------------- menu ----------------
@@ -1417,6 +1537,7 @@ public class CoopNet {
         if (!ImGui.TreeNode("Items and ammo (step 5)")) return;
         ImGui.Text("F5: ask P2 for ammo for your gun.  F6: send P2 ammo for their gun.");
         ImGui.Checkbox("Ask before taking gifts (F7 take, F8 send back)", ref s_askBeforeAccept);
+        ImGui.Checkbox("Trade prompt: look at P2 up close and press E (or A on a pad)", ref s_tradeEnabled);
         if (s_giftOffers.Count > 0) {
             ImGui.Text(GiftOfferLine());
             if (ImGui.Button("Take##gift")) s_giftAnswer = 1; // answered on the game thread

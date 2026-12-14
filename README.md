@@ -78,6 +78,11 @@ Menu: Co-op Net > "Items and ammo".
   a different gun that uses the same ammo (or the same gun, or nothing; set in the menu).
 - **Ask before taking gifts** (menu, off by default): each gift waits for **F7** take or **F8** send back
   (or the Take / Send back buttons). A cutscene prompt gets F7/F8 first; an offer unanswered for 30 s is taken.
+- **Trade prompt**: stand within hand-over range and look at your partner, and a "E Trade" prompt (A on a pad)
+  appears on them, styled like the game's own. Press it to open a trade panel: ask for ammo, send ammo, or
+  give any inventory item or gun. Arrows/D-pad choose (left/right sets 1 / Half / All), Enter/A does it,
+  Backspace/E/B closes. The game's native prompt isn't reused: those come from level gimmicks with their own
+  collision and message text, which the partner body doesn't have.
 - On-screen messages appear at the top of the screen for 5 seconds.
 
 FakePeer keys for testing: `a` ask the game for ammo, `g` give the game 10 rounds, `w` pretend FakePeer
