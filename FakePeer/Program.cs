@@ -36,7 +36,7 @@ using System.Security.Cryptography;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 15; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 16; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
     const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11;
     static uint nextEventId = 1;
@@ -78,6 +78,7 @@ static class FakePeer {
     }
     // t: keep telling the game we own this enemy (as a real partner does 5x a second while nearer it)
     static bool fakeDowned, fakeOut;
+    static bool followSet; static float followX, followY, followZ, followYaw;
     static int fakeAmmo = 60;
     static Guid chaseId, mimicId; static int chaseTick;
     // y: the claimed enemy copies the animation of another enemy, standing in for "what P2's copy is doing"
@@ -163,7 +164,7 @@ static class FakePeer {
             if (to != null) {
                 float x, y, z, yaw;
                 byte[] anim;
-                if (moveMode == 2 && standSet) {
+                if ((moveMode == 2 || fakeDowned || fakeOut) && standSet) { // standing still, or lying where it went down
                     x = standX; y = standY; z = standZ; yaw = standYaw; anim = standAnim;
                 } else if (moveMode == 1 || !rHas) {
                     double t = now / 1000.0;
@@ -172,14 +173,20 @@ static class FakePeer {
                     yaw = (float)Math.Atan2(-Math.Sin(t * 0.8), Math.Cos(t * 0.8));
                     anim = echoAnim;
                 } else {
-                    // replay where you were 1 s ago, shifted 2 m to your right
-                    (long t, float x, float y, float z, float yaw, byte[] anim) h;
-                    lock (histLock) {
-                        while (history.Count > 1 && now - history.Peek().t > 1000) history.Dequeue();
-                        h = history.Count > 0 ? history.Peek() : (now, rx, ry, rz, ryaw, echoAnim);
+                    // follow like a companion: stay put until you're more than 2.5 m away, then walk after you
+                    if (!followSet) { followX = rx + 2f; followY = ry; followZ = rz; followSet = true; }
+                    float fdx = rx - followX, fdz = rz - followZ, fd = MathF.Sqrt(fdx * fdx + fdz * fdz);
+                    bool moving = fd > 2.5f;
+                    if (moving) {
+                        float step = MathF.Min(fd - 2.5f, 6f * 0.05f * (fd > 6f ? 3f : 1f)); // walk, or hurry to catch up
+                        followX += fdx / fd * step; followZ += fdz / fd * step;
                     }
-                    x = h.x + 2f * (float)Math.Cos(h.yaw); y = h.y; z = h.z - 2f * (float)Math.Sin(h.yaw);
-                    yaw = h.yaw; anim = h.anim;
+                    followY += (ry - followY) * 0.3f;
+                    if (fd > 15f) { followX = rx - fdx / fd * 2f; followZ = rz - fdz / fd * 2f; followY = ry; } // left far behind: catch up at once
+                    x = followX; y = followY; z = followZ;
+                    if (fd > 0.01f) followYaw = MathF.Atan2(fdx, fdz); // face you
+                    yaw = followYaw;
+                    anim = echoAnim; // copies your animation
                 }
                 if (moveMode != 2) { standX = x; standY = y; standZ = z; standYaw = yaw; standAnim = anim; standSet = true; }
                 lastSentX = x; lastSentY = y; lastSentZ = z;
@@ -253,7 +260,7 @@ static class FakePeer {
                                   Console.WriteLine(fakeDowned ? "FakePeer is down: walk up to Claire, look at her and hold E (or A) for 3 s" : "FakePeer got up on its own"); break;
                         case 'z': fakeOut = !fakeOut; fakeDowned = false; { byte st = (byte)(fakeOut ? 3 : 0); SendEvent(p2, EvDowned, w => w.Write(st)); }
                                   Console.WriteLine(fakeOut ? "FakePeer is OUT: Claire vanishes; press F9 in game to bring her back (costs a healing item)" : "FakePeer came back on its own"); break;
-                        case 'l': SendEvent(p2, EvRevive, w => { }); Console.WriteLine("Picked the game's player up"); break;
+                        case 'l': SendEvent(p2, EvRevive, w => { w.Write(lastSentX); w.Write(lastSentY); w.Write(lastSentZ); }); Console.WriteLine("Picked the game's player up / brought them back next to FakePeer"); break;
                         case 'u': SendEnemyChange(p2, "Halved under a different id", hp => hp / 2, 0, newId: true); break;
                         case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
@@ -324,6 +331,7 @@ FakePeer debug commands (click this window, then press a key):
                 break;
             }
             case EvRevive:
+                r.ReadSingle(); r.ReadSingle(); r.ReadSingle();
                 Console.WriteLine(fakeOut ? "The game brought FakePeer back (used a healing item)" : "The game picked FakePeer back up");
                 fakeDowned = false; fakeOut = false;
                 break;

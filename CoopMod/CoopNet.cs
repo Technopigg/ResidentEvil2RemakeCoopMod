@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 15; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate
+    const int ProtocolVersion = 16; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate; 16: revive carries position
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -618,6 +618,7 @@ public class CoopNet {
         if (!s_syncAnim) return;
         var motion = GetMotion(s_ghost);
         if (motion == null) { s_animStatus = "Body has no Motion component"; return; }
+        if ((s_partnerDowned || s_partnerOut) && GhostLieDown(motion)) return;
         LayerState[] layers = new LayerState[MaxLayers];
         int n;
         lock (s_animLock) { n = s_remoteLayerCount; Array.Copy(s_remoteLayers, layers, n); }
@@ -808,8 +809,8 @@ public class CoopNet {
         w.Write(MsgState);
         w.Write(++s_sendSeq);
         w.Write(s_localHasPlayer);
-        w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ);
-        w.Write(s_localYaw);
+        if (s_out) { w.Write(s_outX); w.Write(s_outY); w.Write(s_outZ); w.Write(s_outYaw); } // P2 sees my body where I fell
+        else { w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ); w.Write(s_localYaw); }
         int n = s_localLayerCount;
         w.Write((byte)n);
         for (int i = 0; i < n; i++) {
@@ -1304,9 +1305,11 @@ public class CoopNet {
                 PartnerDownedChanged(state);
                 break;
             }
-            case EvRevive:
-                RevivedByPartner();
+            case EvRevive: {
+                float rx = r.ReadSingle(), ry = r.ReadSingle(), rz = r.ReadSingle();
+                RevivedByPartner(rx, ry, rz);
                 break;
+            }
             case EvPickupTaken: {
                 uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
                 PartnerTookPickup(key, item, wt);
@@ -1455,7 +1458,7 @@ public class CoopNet {
 
     static void UpdateTradePrompt() {
         s_tradePrompt = false;
-        if (!s_tradeEnabled || s_role == Role.None || !s_smValid || !s_localHasPlayer || s_inCutscene) { s_tradeOpen = false; return; }
+        if (!s_tradeEnabled || s_role == Role.None || !s_smValid || !s_localHasPlayer || s_inCutscene || s_partnerOut || s_out || s_downed) { s_tradeOpen = false; return; }
         float dx = s_smX - s_localX, dy = s_smY - s_localY, dz = s_smZ - s_localZ;
         float d = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
         float range = s_giveRange > 0f ? s_giveRange : 3f;
@@ -1904,6 +1907,22 @@ public class CoopNet {
         } catch (Exception e) { API.LogInfo("[CoopNet] restriction failed: " + e.Message); }
     }
 
+    // P2's body lies down here with the same lying-down animation my own character uses (the body
+    // borrowed my animation banks, so the ids are valid), whatever P2's game is playing.
+    static bool GhostLieDown(via.motion.Motion motion) {
+        ScanPlayerMotions();
+        if (s_downChoice < 0 || s_downChoice >= s_downCandidates.Count) return false;
+        var c = s_downCandidates[s_downChoice];
+        try {
+            var l = motion.getLayer(0); if (l == null) return false;
+            if (l.MotionBankID != c.bank || l.MotionID != c.id) { if (motion.findMotionBank(c.bank) == null) return false; l.changeMotion(c.bank, c.id, 0f); l.Speed = 1f; }
+            else if (l.Frame >= c.end - 2f) { l.Frame = c.end - 1f; l.Speed = 0f; }
+            for (uint i = 1; i < motion.getLayerCount(); i++) { var o = motion.getLayer(i); if (o != null) o.Speed = 0f; }
+            s_animStatus = "Anim: P2 is down, lying-down pose";
+            return true;
+        } catch { return false; }
+    }
+
     static void PartnerDownedChanged(byte state) {
         bool was = s_partnerDowned, wasOut = s_partnerOut;
         s_partnerDowned = state == 1;
@@ -1911,14 +1930,14 @@ public class CoopNet {
         s_reviveProgress = 0f;
         if (state == 1 && !was) Toast("P2 is down! Get to them and hold E (A) to revive");
         else if (state == 0 && (was || wasOut)) Toast("P2 is back up");
-        else if (state == 3) Toast($"P2 is out and watching you. Bring them back with a healing item: {BringBackKeyName} or the Downed menu");
+        else if (state == 3) Toast($"P2 is out and watching you. Bring them back with a healing item: {BringBackKeyName} (anywhere) or the Downed menu");
         else if (state == 2) { Toast("P2 didn't make it"); if (s_out) RealDeath("P2 didn't make it either"); }
         if (state == 1 && s_downed) BleedOut("You're both down");
         if (state == 3 && s_downed) RealDeath("You're both out");
     }
 
-    static void RevivedByPartner() {
-        if (s_out) { s_reviveCount++; LeaveOut(true); Toast("P2 brought you back"); return; }
+    static void RevivedByPartner(float rx, float ry, float rz) {
+        if (s_out) { s_reviveCount++; s_reviverX = rx; s_reviverY = ry; s_reviverZ = rz; LeaveOut(true); Toast("P2 brought you back"); return; }
         if (!s_downed) return;
         s_reviveCount++;
         GetUp("revived by P2", true);
@@ -1934,6 +1953,7 @@ public class CoopNet {
     // die, it's a real game over for both.
     static bool s_spectateEnabled = true, s_out, s_partnerOut, s_bringBackNeedsItem = true, s_camFlip;
     static long s_nextOutWarp;
+    static float s_reviverX, s_reviverY, s_reviverZ, s_outX, s_outY, s_outZ, s_outYaw;
     static volatile bool s_bringBackRequested;
     static float s_camDist = 3f, s_camHeight = 1.8f;
     const int VK_F9 = 0x78;
@@ -1941,6 +1961,8 @@ public class CoopNet {
     static bool s_f9Down;
 
     static void GoOut(string why) {
+        s_outX = s_localX; s_outY = s_localY; s_outZ = s_localZ; s_outYaw = s_localYaw; // the body stays here for P2
+        s_reviverX = s_remoteX; s_reviverY = s_remoteY; s_reviverZ = s_remoteZ;
         s_out = true;
         s_downed = false;
         Disarm();
@@ -1957,7 +1979,7 @@ public class CoopNet {
         RestrictOut(false);
         try { var go = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer; if (go != null) go.DrawSelf = true; } catch { }
         if (backInGame) {
-            WarpMe(s_remoteX + 1f, s_remoteY, s_remoteZ);
+            WarpMe(s_reviverX + 1f, s_reviverY, s_reviverZ); // next to whoever brought you back
             try {
                 var hp = s_myCondition?.HitPointController;
                 if (hp != null) {
@@ -2015,9 +2037,24 @@ public class CoopNet {
     // Follow camera: behind and above P2's body, looking at their shoulders. Written after the game's
     // own camera update (late update) and again just before the scene is locked for rendering.
     [Callback(typeof(LateUpdateBehavior), CallbackType.Post)]
-    public static void OnSpectateLate() { if (s_out) PlaceSpectateCamera(); }
+    public static void OnSpectateLate() { if (s_out) PlaceSpectateCamera(); if (s_downed) HoldDownTransform(); }
     [Callback(typeof(BeforeLockSceneRendering), CallbackType.Pre)]
-    public static void OnSpectateBeforeRender() { if (s_out) PlaceSpectateCamera(); }
+    public static void OnSpectateBeforeRender() { if (s_out) PlaceSpectateCamera(); if (s_downed) HoldDownTransform(); }
+
+    // While down, put facing (and, once landed, position) back after the game's own late update
+    // and again right before drawing, so a turn input never shows on screen.
+    static void HoldDownTransform() {
+        try {
+            var t = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer?.Transform;
+            if (t == null) return;
+            var q = t.Rotation;
+            if (q.x != s_downYawX || q.y != s_downYawY || q.z != s_downYawZ || q.w != s_downYawW) { q.x = s_downYawX; q.y = s_downYawY; q.z = s_downYawZ; q.w = s_downYawW; t.Rotation = q; }
+            if (s_poseFreezeAt == 0 || s_poseFrozen) {
+                var p = t.Position;
+                if (p.x != s_downX || p.z != s_downZ) t.Position = Vec(s_downX, s_downY, s_downZ);
+            }
+        } catch { }
+    }
 
     static void PlaceSpectateCamera() {
         try {
@@ -2059,7 +2096,7 @@ public class CoopNet {
         } else Toast("Bringing P2 back");
         s_partnerOut = false;
         s_reviveCount++;
-        SendEvent(EvRevive, w => { });
+        SendEvent(EvRevive, w => { w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ); });
     }
 
     static void PollBringBackKey(bool focused) {
@@ -2079,7 +2116,7 @@ public class CoopNet {
             s_reviveProgress = 0f;
             s_partnerDowned = false;
             s_reviveCount++;
-            SendEvent(EvRevive, w => { });
+            SendEvent(EvRevive, w => { w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ); });
             Toast("You picked P2 up");
         }
     }
@@ -3454,7 +3491,7 @@ public class CoopNet {
         ExpireGiftOffers(now);
         // hide P2's body while a cutscene plays on my screen
         if (s_ghost != null) {
-            bool hide = s_inCutscene || s_partnerOut;
+            bool hide = s_inCutscene;
             if (hide != s_ghostHiddenForCutscene) {
                 try { s_ghost.DrawSelf = !hide; } catch { }
                 s_ghostHiddenForCutscene = hide;

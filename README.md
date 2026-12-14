@@ -204,14 +204,16 @@ aren't mapped.
   keep dropping you from their hate lists, so they go for your partner.
 - FakePeer pretends to carry 60 rounds and answers F5 with up to half (`m` refills).
 
-### Out and spectating (protocol v15)
+### Out and spectating (protocol v16)
 
 - Bleeding out while your partner is still up doesn't end the game: you're **out**. Your character is hidden,
   invincible and ungrabbable (survivor restriction, Npc layer), is warped along with your partner every second
   so their area stays loaded on your PC, and your camera follows their body from behind (menu: distance,
   height, flip if it faces the wrong way).
-- Your partner brings you back with **F9** (or the Downed menu), using up one healing item (green herb, then a
-  mixed herb, then first aid spray; can be switched off). You reappear next to them with a third of your health.
+- Your body stays where you fell, lying down, on your partner's screen (trading with it is off). A downed
+  partner's body also lies down with the same animation.
+- Your partner brings you back with **F9** from anywhere (or the Downed menu), using up one healing item (green herb, then a
+  mixed herb, then first aid spray; can be switched off). You reappear next to whoever brought you back, with a third of your health.
 - Game over only when both are out of action: you're both down, or one is out and the other bleeds out or dies.
 - If the partner disconnects while you're out, you're put back in the game where they were.
 - FakePeer: `z` FakePeer is out (bring it back with F9), `l` brings the game's player back.
