@@ -16,7 +16,8 @@
 // Keys while it runs (items, step 5):
 //   a  ask the game for ammo (like pressing F5 on the other PC)
 //   g  give the game 10 rounds for its equipped gun
-//   w  pretend FakePeer found a weapon (Matilda, WP0000) so the game gets a reward gun
+//   w  pretend FakePeer (Claire) found the MQ 11 SMG, so a Leon game gets the W-870
+//   e  pretend FakePeer found the GM 79, so a Leon game gets the Lightning Hawk
 //   r  toggle refusing gifts (sends them back, to test the refund path)
 // FakePeer also answers the game's F5 ammo requests by sending what was asked for.
 
@@ -140,7 +141,8 @@ static class FakePeer {
                         case 'a': SendEvent(p2, EvAmmoRequest, w => { w.Write(gameBullet); w.Write(15); }); Console.WriteLine($"Asked the game for ammo item {gameBullet}"); break;
                         case 'g': if (gameBullet == 0) { Console.WriteLine("Game has no gun equipped"); break; }
                                   SendEvent(p2, EvItemGift, w => { w.Write((byte)0); w.Write(gameBullet); w.Write(10); w.Write(0); w.Write("ammo"); }); Console.WriteLine("Gave the game 10 rounds"); break;
-                        case 'w': SendEvent(p2, EvWeaponFound, w => { w.Write(1); w.Write("WP0000"); }); Console.WriteLine("Told the game we found WP0000"); break;
+                        case 'w': SendEvent(p2, EvWeaponFound, w => { w.Write(21); w.Write("MQ 11 SMG"); }); Console.WriteLine("Told the game we found the MQ 11 SMG (Leon should get the W-870)"); break;
+                        case 'e': SendEvent(p2, EvWeaponFound, w => { w.Write(42); w.Write("GM 79 grenade launcher"); }); Console.WriteLine("Told the game we found the GM 79 (Leon should get the Lightning Hawk)"); break;
                         case 'r': refuseGifts = !refuseGifts; Console.WriteLine("Refuse gifts: " + refuseGifts); break;
                     }
                 }
