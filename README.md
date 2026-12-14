@@ -196,4 +196,8 @@ aren't mapped.
   lower a lethal hit to leave 1 HP, only for your own player.
 - Menu: Co-op Net > "Downed and revive" (on/off, bleed-out time, test buttons).
 - FakePeer: `d` FakePeer goes down (revive it in game), `l` picks the game's player up.
-- Not yet: a lying-down animation for the downed player.
+- While down: your guns are put away (and kept away) so you can't aim or shoot, and re-equipped when you get up;
+  a large "toss" stagger knocks you to the floor and the animation is frozen once you land (menu: pose and
+  freeze delay); grabs and knockbacks are off (survivor restriction, Debug layer); enemies can't see you and
+  keep dropping you from their hate lists, so they go for your partner.
+- FakePeer pretends to carry 60 rounds and answers F5 with up to half (`m` refills).

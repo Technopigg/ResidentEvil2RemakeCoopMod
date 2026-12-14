@@ -1645,6 +1645,8 @@ public class CoopNet {
         long now = s_clock.ElapsedMilliseconds;
         s_downedSince = now; s_downedUntil = now + (long)(s_bleedOutSec * 1000);
         try { var h0 = s_myCondition?.HitPointController; if (h0 != null) h0.Invincible = true; } catch { }
+        Disarm();
+        KnockDown();
         SendEvent(EvDowned, w => w.Write((byte)1));
         API.LogInfo($"[CoopNet] downed ({why}) at ({p.x:F1}, {p.y:F1}, {p.z:F1}), bleed-out in {s_bleedOutSec:F0} s");
     }
@@ -1660,12 +1662,14 @@ public class CoopNet {
                 hp.Invincible = false;
             }
         } catch { }
+        UndoDownPose();
         if (tell) SendEvent(EvDowned, w => w.Write((byte)0));
         API.LogInfo($"[CoopNet] back up ({why})");
     }
 
     static void BleedOut(string why) {
         s_downed = false;
+        UndoDownPose();
         SendEvent(EvDowned, w => w.Write((byte)2));
         Toast(why);
         s_allowDeath = true;
@@ -1683,6 +1687,9 @@ public class CoopNet {
         if (s_role == Role.None || !s_remoteHasPlayer) { GetUp("partner gone", false); return; }
         if (s_partnerDowned) { BleedOut("You're both down"); return; }
         if (now > s_downedUntil) { BleedOut("Bled out"); return; }
+        KeepDisarmed(now);
+        UpdateDownPose(now);
+        if (s_poseFreezeAt != 0 && !s_poseFrozen) return; // still falling: let the fall move you
         try { // hold still where you fell
             var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
             var t = player?.Transform;
@@ -1691,6 +1698,116 @@ public class CoopNet {
                 if ((p.x - s_downX) * (p.x - s_downX) + (p.z - s_downZ) * (p.z - s_downZ) > 0.01f) t.Position = Vec(s_downX, s_downY, s_downZ);
             }
         } catch { }
+    }
+
+    // --- what being down looks and plays like ---
+    // Guns: every equipped weapon is unequipped (and kept unequipped) so you can't aim or shoot;
+    // the first one is equipped again when you get up.
+    // Pose: a large "toss" stagger knocks you to the floor (the game's own fall), then the body's
+    // animation is frozen once you're on the ground (s_downFreezeMs after the hit) so you stay down.
+    // Your partner sees the same pose, since their copy of you mirrors your animation.
+    // Grabs and knockbacks are switched off through the survivor restriction system while down.
+    static readonly List<int> s_disarmedSlots = new();
+    static long s_nextDisarm, s_poseFreezeAt, s_poseLogUntil, s_nextPoseLog;
+    static bool s_poseFrozen, s_restricted;
+    static int s_downPose = 1; // 0 stand, 1 knocked to the floor
+    static float s_downFreezeMs = 900f;
+    static ManagedObject s_downRestriction;
+    static _System.Type s_restrictType;
+
+    static void Disarm() {
+        s_disarmedSlots.Clear();
+        UnequipAll(true);
+    }
+    static void UnequipAll(bool remember) {
+        try {
+            var inv = GetInventory(); if (inv == null) return;
+            var slots = inv.Slots;
+            for (int i = 0; i < slots.Count; i++) {
+                var sl = slots[i];
+                if (sl == null || sl.IsBlank || !sl.IsWeapon) continue;
+                if (!inv.isEquipSlot(sl.Index)) continue;
+                if (remember && !s_disarmedSlots.Contains(sl.Index)) s_disarmedSlots.Add(sl.Index);
+                inv.unequipSlot(sl.Index);
+                API.LogInfo($"[CoopNet] downed: put away {SlotName(sl)}");
+            }
+        } catch (Exception e) { API.LogInfo("[CoopNet] disarm failed: " + e.Message); }
+    }
+    static void KeepDisarmed(long now) {
+        if (now < s_nextDisarm) return;
+        s_nextDisarm = now + 200;
+        UnequipAll(false);
+    }
+
+    static via.motion.Motion MyMotion() => GetMotion(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
+
+    static void KnockDown() {
+        long now = s_clock.ElapsedMilliseconds;
+        s_poseFrozen = false;
+        s_poseLogUntil = now + 2500;
+        if (s_downPose == 1) {
+            try {
+                var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+                var f = player.Transform.Rotation; // fall backwards: push from the front
+                float yaw = YawFromQuat(f.x, f.y, f.z, f.w);
+                s_myCondition?.setDamageAction(app.ropeway.SurvivorDefine.Damage.Type.TossLarge, Vec(-MathF.Sin(yaw), 0f, -MathF.Cos(yaw)), false, (app.ropeway.EnemyDefine.KindID)0);
+                s_poseFreezeAt = now + (long)s_downFreezeMs;
+                API.LogInfo("[CoopNet] downed: knocked to the floor");
+            } catch (Exception e) { API.LogInfo("[CoopNet] knock-down failed: " + e.Message); s_poseFreezeAt = 0; }
+        } else s_poseFreezeAt = 0;
+        if (s_poseFreezeAt == 0) Restrict(true);
+    }
+
+    static void UpdateDownPose(long now) {
+        if (now < s_poseLogUntil && now >= s_nextPoseLog) {
+            s_nextPoseLog = now + 200;
+            try { var l = MyMotion()?.getLayer(0); if (l != null) API.LogInfo($"[CoopNet] downed pose: bank {l.MotionBankID} motion {l.MotionID} frame {l.Frame:F0} speed {l.Speed:F2}"); } catch { }
+        }
+        if (s_poseFreezeAt != 0 && now >= s_poseFreezeAt && !s_poseFrozen) {
+            s_poseFrozen = true; Restrict(true);
+            try { var p = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer?.Transform.Position; if (p != null) { s_downX = p.x; s_downY = p.y; s_downZ = p.z; } } catch { }
+        }
+        if (s_poseFrozen) {
+            try {
+                var m = MyMotion();
+                if (m != null) for (uint i = 0; i < m.getLayerCount(); i++) { var l = m.getLayer(i); if (l != null && l.Speed != 0f) l.Speed = 0f; }
+            } catch { }
+        }
+    }
+
+    static void Restrict(bool on) {
+        try {
+            var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            if (player == null) return;
+            s_restrictType ??= app.ropeway.survivor.SurvivorRestrictionCollector.REFType.GetRuntimeType().As<_System.Type>();
+            var c = player.getComponent(s_restrictType);
+            if (c == null) return;
+            var col = (c as IObject).As<app.ropeway.survivor.SurvivorRestrictionCollector>();
+            if (on && !s_restricted) {
+                s_downRestriction ??= app.ropeway.SurvivorDefine.Restriction.Request.REFType.CreateInstance(0).Globalize();
+                var req = s_downRestriction.As<app.ropeway.SurvivorDefine.Restriction.Request>();
+                req.Layer = app.ropeway.SurvivorDefine.Restriction.Layer.Debug;
+                req.Target = app.ropeway.SurvivorDefine.Restriction.Target.IgnoreGrapple | app.ropeway.SurvivorDefine.Restriction.Target.IgnoreBlow | app.ropeway.SurvivorDefine.Restriction.Target.Invincible;
+                col.register(req); col.apply(); s_restricted = true;
+                API.LogInfo("[CoopNet] downed: grabs and knockbacks off");
+            } else if (!on && s_restricted) {
+                col.unregister(app.ropeway.SurvivorDefine.Restriction.Layer.Debug); col.apply(); s_restricted = false;
+            }
+        } catch (Exception e) { API.LogInfo("[CoopNet] restriction failed: " + e.Message); }
+    }
+
+    static void UndoDownPose() {
+        s_poseFreezeAt = 0;
+        if (s_poseFrozen) {
+            s_poseFrozen = false;
+            try { var m = MyMotion(); if (m != null) for (uint i = 0; i < m.getLayerCount(); i++) { var l = m.getLayer(i); if (l != null) l.Speed = 1f; } } catch { }
+        }
+        Restrict(false);
+        try {
+            var inv = GetInventory();
+            if (inv != null && s_disarmedSlots.Count > 0) inv.equipSlot(s_disarmedSlots[0]);
+        } catch { }
+        s_disarmedSlots.Clear();
     }
 
     static void PartnerDownedChanged(byte state) {
@@ -1737,6 +1854,10 @@ public class CoopNet {
         ImGui.Checkbox("Go down instead of dying while P2 is connected", ref s_downedEnabled);
         ImGui.SliderFloat("Bleed-out time (s)", ref s_bleedOutSec, 15f, 180f, "%.0f");
         ImGui.Text($"Me: {(s_downed ? "DOWN" : "up")}   P2: {(s_partnerDowned ? "DOWN" : "up")}   downs {s_downCount}, revives {s_reviveCount}   (hp hooks on: {(s_myHpAddr != 0 ? "yes" : "no")})");
+        ImGui.Text("Down pose:"); ImGui.SameLine();
+        if (ImGui.RadioButton("on the floor", s_downPose == 1)) s_downPose = 1; ImGui.SameLine();
+        if (ImGui.RadioButton("standing", s_downPose == 0)) s_downPose = 0;
+        ImGui.SliderFloat("Freeze the fall after (ms)", ref s_downFreezeMs, 200f, 2500f, "%.0f");
         if (ImGui.Button("Test: go down now")) s_pendingDown = 1;
         ImGui.SameLine();
         if (ImGui.Button("Test: get up")) s_testGetUp = true;
@@ -2680,6 +2801,7 @@ public class CoopNet {
             if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
             CheckStuckKills(now);
             foreach (var le in s_enemies.Values) if (le.Puppet && now >= le.PartnerOwnsUntil) ReleasePuppet(le);
+            if (s_downed) ForgetMe(now);
             UpdateTargets(now);
             s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}, sightings of P2's body: {s_ghostSightings}, run by P2's game: {s_puppetCount} (motions copied {s_puppetMotions})";
         } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
@@ -2916,10 +3038,16 @@ public class CoopNet {
     [MethodHook(typeof(app.ropeway.enemy.sensor.EnemySensor), nameof(app.ropeway.enemy.sensor.EnemySensor.checkSightSensor), MethodHookType.Pre, false)]
     static PreHookResult OnEnemySight(Span<ulong> args) {
         try {
-            if (s_unloaded || !s_enemiesTargetGhost || s_ghost == null || s_role == Role.None || args.Length < 2) return PreHookResult.Continue;
+            if (s_unloaded || s_role == Role.None || args.Length < 2) return PreHookResult.Continue;
+            if (!s_enemiesTargetGhost || s_ghost == null) {
+                if (!s_downed) return PreHookResult.Continue;
+                lock (s_sensorLock) if (!s_bySensor.ContainsKey(args[1])) return PreHookResult.Continue;
+                return PreHookResult.Skip;
+            }
             LocalEnemy le;
             lock (s_sensorLock) if (!s_bySensor.TryGetValue(args[1], out le)) return PreHookResult.Continue;
-            if (s_clock.ElapsedMilliseconds >= le.PartnerOwnsUntil || le.Hate == null) return PreHookResult.Continue;
+            if (s_clock.ElapsedMilliseconds >= le.PartnerOwnsUntil || le.Hate == null)
+                return s_downed ? PreHookResult.Skip : PreHookResult.Continue; // a downed player is invisible to them
             var sensor = ManagedObject.ToManagedObject(args[1]).As<app.ropeway.enemy.sensor.EnemySensor>();
             var g = s_ghost.Transform.Position; var e = le.Go.Transform.Position;
             float dx = g.x - e.x, dz = g.z - e.z;
@@ -2932,6 +3060,23 @@ public class CoopNet {
             }
             return PreHookResult.Skip; // don't let it see me while P2 is the nearer player
         } catch { return PreHookResult.Continue; }
+    }
+
+    // While I'm down, enemies drop me from their hate lists (sound or touch can re-add me, so
+    // keep doing it) and turn to P2's body if they can see it.
+    static long s_nextForget;
+    static void ForgetMe(long now) {
+        if (now < s_nextForget) return;
+        s_nextForget = now + 250;
+        var me = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+        if (me == null) return;
+        foreach (var le in s_enemies.Values) {
+            if (le.Hate == null) continue;
+            try {
+                le.Hate.lose(me);
+                if (s_ghost != null) le.Ctrl.ActionTarget?.setTargetObject(s_ghost); else le.Ctrl.ActionTarget?.clearTarget();
+            } catch { }
+        }
     }
 
     static void ReleasePuppet(LocalEnemy le) {

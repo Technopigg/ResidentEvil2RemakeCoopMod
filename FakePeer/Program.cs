@@ -78,6 +78,7 @@ static class FakePeer {
     }
     // t: keep telling the game we own this enemy (as a real partner does 5x a second while nearer it)
     static bool fakeDowned;
+    static int fakeAmmo = 60;
     static Guid chaseId, mimicId; static int chaseTick;
     // y: the claimed enemy copies the animation of another enemy, standing in for "what P2's copy is doing"
     static void ToggleMimic() {
@@ -247,6 +248,7 @@ static class FakePeer {
                         case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
                         case 't': ToggleChase(); break;
                         case 'y': ToggleMimic(); break;
+                        case 'm': fakeAmmo = 60; Console.WriteLine("FakePeer's pretend ammo refilled to 60"); break;
                         case 'd': fakeDowned = !fakeDowned; { byte st = (byte)(fakeDowned ? 1 : 0); SendEvent(p2, EvDowned, w => w.Write(st)); }
                                   Console.WriteLine(fakeDowned ? "FakePeer is down: walk up to Claire, look at her and hold E (or A) for 3 s" : "FakePeer got up on its own"); break;
                         case 'l': SendEvent(p2, EvRevive, w => { }); Console.WriteLine("Picked the game's player up"); break;
@@ -297,6 +299,7 @@ FakePeer debug commands (click this window, then press a key):
              n  move it 3 m (as if P2 owned it and it walked)
              t  claim the enemy nearest you, like a real P2 who is nearer it (press again to let go)
              y  the claimed enemy copies another zombie's animation (tests grab/attack sync)
+  Ammo       m  refill FakePeer's pretend ammo (it starts with 60 and answers F5 with up to half)
   Downed     d  FakePeer goes down (press again to get up)     l  pick the game's player back up
              u  halve its health using a different id (tests pairing of mid-game spawns)
   Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
@@ -336,8 +339,16 @@ FakePeer debug commands (click this window, then press a key):
             }
             case EvAmmoRequest: {
                 int bullet = r.ReadInt32(); int want = r.ReadInt32();
-                Console.WriteLine($"Game asked for {want} of ammo item {bullet}; sending it");
-                SendEvent(src, EvItemGift, w => { w.Write((byte)0); w.Write(bullet); w.Write(want); w.Write(0); w.Write("ammo"); });
+                // FakePeer has no real inventory; it pretends to carry 60 rounds and gives up to half, like the game does
+                int give = Math.Min(want, Math.Max(fakeAmmo / 2, Math.Min(fakeAmmo, 1)));
+                if (give <= 0) {
+                    Console.WriteLine($"Game asked for {want} of ammo item {bullet}; FakePeer is out (press m to refill)");
+                    SendEvent(src, EvNotice, w => w.Write("P2 has no ammo for that gun"));
+                    break;
+                }
+                fakeAmmo -= give;
+                Console.WriteLine($"Game asked for {want} of ammo item {bullet}; sending {give} ({fakeAmmo} left)");
+                SendEvent(src, EvItemGift, w => { w.Write((byte)0); w.Write(bullet); w.Write(give); w.Write(0); w.Write("ammo"); });
                 break;
             }
             case EvWeaponFound: {
