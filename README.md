@@ -148,15 +148,20 @@ pickup in front of you (re-uses an empty item spot from the area), drop a box of
 P2 picked up an item (for the key item disconnect test). No teleport yet: the game's room coordinates
 aren't mapped.
 
-## Step 9: enemy sync (protocol v10)
+## Step 9: enemy sync (protocol v12)
 
 - Enemies are matched by `EnemyController.ContextGUID` (from the level data, the same on both PCs).
 - Health, lowest wins: each side sends the HP it sees; a lower HP from the partner is applied as damage,
   so either player's shots count and deaths play out normally in both games.
 - Position: the player nearer an enemy owns it (ties go to the host). The other game snaps it to the
   owner's position when it drifts more than 1.5 m.
-- Known gap: zombies in each game still choose their targets from that game's own player.
-- FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m.
+- Targets: an enemy the partner owns (it's nearer them) is told to hunt the partner's body in your game
+  (`EnemyHateController.find(ghost, Sight)`); when it becomes yours again it `lose`s the body. Toggle in the menu.
+- Mid-game spawns: enemies that spawn from triggers can get different ids on each PC. Each enemy carries its
+  `KindID`, and an unknown id is paired with your nearest unclaimed enemy of the same kind within 4 m.
+- Kills from the partner call `dead()` + `applyDead()` so the zombie falls instead of idling at 0 HP.
+- FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m, `t` makes it chase
+  FakePeer's body, `u` halves its health under a different id (pairing test).
 
 ## Step 10: cutscenes, boss fights and teleport (protocol v11)
 

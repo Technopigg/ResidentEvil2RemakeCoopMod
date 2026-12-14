@@ -32,10 +32,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 11; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 12; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
     const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9;
     static uint nextEventId = 1;
@@ -58,11 +59,11 @@ static class FakePeer {
     static float rx, ry, rz;
     static float lastSentX, lastSentY, lastSentZ;
     static readonly object enemyLock = new();
-    static List<(Guid id, float x, float y, float z, float yaw, int hp)> gameEnemies = new();
+    static List<(Guid id, float x, float y, float z, float yaw, int hp, int kind)> gameEnemies = new();
 
     // Pretend our copy of the enemy nearest the game's player changed: hp < 0 keeps the game's hp.
-    static void SendEnemyChange(IPEndPoint to, string what, Func<int, int> hpChange, float moveBy) {
-        (Guid id, float x, float y, float z, float yaw, int hp) best = default; float bestD = float.MaxValue;
+    static void SendEnemyChange(IPEndPoint to, string what, Func<int, int> hpChange, float moveBy, bool owned = false, bool newId = false) {
+        (Guid id, float x, float y, float z, float yaw, int hp, int kind) best = default; float bestD = float.MaxValue;
         lock (enemyLock) foreach (var e in gameEnemies) {
             float d = (e.x - rx) * (e.x - rx) + (e.z - rz) * (e.z - rz);
             if (e.hp > 0 && d < bestD) { bestD = d; best = e; }
@@ -70,7 +71,9 @@ static class FakePeer {
         if (bestD == float.MaxValue) { Console.WriteLine("The game hasn't reported any living enemies near it"); return; }
         int hp = hpChange(best.hp);
         float x = best.x + moveBy, z = best.z;
-        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(best.id.ToByteArray()); w.Write(moveBy != 0); w.Write(x); w.Write(best.y); w.Write(z); w.Write(best.yaw); w.Write(hp); });
+        // newId: pretend our game gave this enemy a different id (spawned mid-game), so the game must pair it by kind and position
+        var id = newId ? new Guid(MD5.HashData(best.id.ToByteArray())) : best.id;
+        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(id.ToByteArray()); w.Write(owned || moveBy != 0); w.Write(x); w.Write(best.y); w.Write(z); w.Write(best.yaw); w.Write(hp); w.Write(best.kind); });
         Console.WriteLine($"{what}: enemy {best.id.ToString().Substring(0, 8)} {MathF.Sqrt(bestD):F1} m from you, hp {best.hp} -> {hp}{(moveBy != 0 ? $", moved {moveBy} m" : "")}");
     }
     static bool rHas;
@@ -204,6 +207,8 @@ static class FakePeer {
                         case 'k': SendEnemyChange(p2, "Killed", hp => 0, 0); break;
                         case 'j': SendEnemyChange(p2, "Shot", hp => hp / 2, 0); break;
                         case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
+                        case 't': SendEnemyChange(p2, "Now chasing FakePeer", hp => hp, 0, owned: true); break;
+                        case 'u': SendEnemyChange(p2, "Halved under a different id", hp => hp / 2, 0, newId: true); break;
                         case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
                 }
@@ -248,6 +253,8 @@ FakePeer debug commands (click this window, then press a key):
              r  refuse gifts on/off (tests items coming back)
   Enemies    k  kill the enemy nearest you      j  halve its health
              n  move it 3 m (as if P2 owned it and it walked)
+             t  make it chase FakePeer's body (as if it were nearer P2)
+             u  halve its health using a different id (tests pairing of mid-game spawns)
   Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
              b  end it
   Story      p  play back the flags saved in flags.txt
@@ -375,11 +382,11 @@ FakePeer debug commands (click this window, then press a key):
                     case MsgAck: r.ReadUInt32(); break;
                     case MsgEnemies: {
                         int n = r.ReadByte();
-                        var list = new List<(Guid id, float x, float y, float z, float yaw, int hp)>();
+                        var list = new List<(Guid id, float x, float y, float z, float yaw, int hp, int kind)>();
                         for (int i = 0; i < n; i++) {
                             var id = new Guid(r.ReadBytes(16)); r.ReadBoolean();
-                            float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle(), yaw = r.ReadSingle(); int hp = r.ReadInt32();
-                            list.Add((id, x, y, z, yaw, hp));
+                            float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle(), yaw = r.ReadSingle(); int hp = r.ReadInt32(); int kind = r.ReadInt32();
+                            list.Add((id, x, y, z, yaw, hp, kind));
                         }
                         lock (enemyLock) gameEnemies = list;
                         break;

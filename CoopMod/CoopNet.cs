@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 11; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes
+    const int ProtocolVersion = 12; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -2232,14 +2232,17 @@ public class CoopNet {
     //   it is; the other side snaps it there when it drifts more than 1.5 m.
     // Known gap: each game's zombies still pick their targets from that game's own player.
     static bool s_syncEnemies = true;
-    struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp; }
-    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; }
+    struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp, Kind; }
+    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public int TargetsGhost; }
     static readonly Dictionary<Guid, LocalEnemy> s_enemies = new();
     static readonly object s_enemyInLock = new();
     static List<EnemyNet> s_enemyIn;
     static long s_lastEnemyScan, s_lastEnemySend;
     static int s_enemyDamageApplied, s_enemySnaps, s_enemyMatched, s_enemyPacketsIn;
-    static _System.Type s_enemyType;
+    static _System.Type s_enemyType, s_hateType;
+    static readonly Dictionary<Guid, Guid> s_enemyAlias = new(); // partner's id -> my id, for enemies spawned mid-game
+    static bool s_enemiesTargetGhost = true;
+    static int s_aliasMade, s_ghostTargets;
     static string s_enemyStatus = "";
 
     static Guid ToGuid(_System.Guid g) { try { return Guid.Parse(g.ToString()); } catch { return Guid.Empty; } }
@@ -2255,11 +2258,20 @@ public class CoopNet {
                 var id = ToGuid(ec.ContextGUID);
                 if (id == Guid.Empty) continue;
                 alive.Add(id);
-                if (!s_enemies.ContainsKey(id))
-                    s_enemies[id] = new LocalEnemy { Ctrl = ec, Go = c.GameObject, Hp = ec.HitPoint };
+                if (!s_enemies.ContainsKey(id)) {
+                    int kind = -1; try { kind = (int)ec.KindID; } catch { }
+                    app.ropeway.EnemyHateController hate = null;
+                    try {
+                        s_hateType ??= app.ropeway.EnemyHateController.REFType.GetRuntimeType().As<_System.Type>();
+                        var hc = c.GameObject.getComponent(s_hateType);
+                        if (hc != null) hate = (hc as IObject).As<app.ropeway.EnemyHateController>();
+                    } catch { }
+                    s_enemies[id] = new LocalEnemy { Ctrl = ec, Go = c.GameObject, Hp = ec.HitPoint, Kind = kind, Hate = hate };
+                }
             } catch { }
         }
         foreach (var k in new List<Guid>(s_enemies.Keys)) if (!alive.Contains(k)) s_enemies.Remove(k);
+        foreach (var kv in new Dictionary<Guid, Guid>(s_enemyAlias)) if (!alive.Contains(kv.Value)) s_enemyAlias.Remove(kv.Key);
     }
 
     static bool IOwn(float ex, float ez) {
@@ -2278,7 +2290,7 @@ public class CoopNet {
             if (incoming != null) ApplyEnemies(incoming);
             if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
             CheckStuckKills(now);
-            s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's.  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}";
+            s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}";
         } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
     }
 
@@ -2291,7 +2303,7 @@ public class CoopNet {
                 if (dx * dx + dz * dz > 40f * 40f) continue; // only what's around me
                 var q = kv.Value.Go.Transform.Rotation;
                 int hp = kv.Value.Hp?.CurrentHitPoint ?? 0;
-                list.Add(new EnemyNet { Id = kv.Key, Owned = IOwn(p.x, p.z), X = p.x, Y = p.y, Z = p.z, Yaw = YawFromQuat(q.x, q.y, q.z, q.w), Hp = hp });
+                list.Add(new EnemyNet { Id = kv.Key, Owned = IOwn(p.x, p.z), X = p.x, Y = p.y, Z = p.z, Yaw = YawFromQuat(q.x, q.y, q.z, q.w), Hp = hp, Kind = kv.Value.Kind });
                 if (list.Count >= 32) break;
             } catch { }
         }
@@ -2300,7 +2312,7 @@ public class CoopNet {
         if (peer == null) return;
         Send(peer, w => {
             w.Write(MsgEnemies); w.Write((byte)list.Count);
-            foreach (var e in list) { w.Write(e.Id.ToByteArray()); w.Write(e.Owned); w.Write(e.X); w.Write(e.Y); w.Write(e.Z); w.Write(e.Yaw); w.Write(e.Hp); }
+            foreach (var e in list) { w.Write(e.Id.ToByteArray()); w.Write(e.Owned); w.Write(e.X); w.Write(e.Y); w.Write(e.Z); w.Write(e.Yaw); w.Write(e.Hp); w.Write(e.Kind); }
         });
     }
 
@@ -2308,15 +2320,36 @@ public class CoopNet {
         int n = r.ReadByte();
         var list = new List<EnemyNet>(n);
         for (int i = 0; i < n; i++)
-            list.Add(new EnemyNet { Id = new Guid(r.ReadBytes(16)), Owned = r.ReadBoolean(), X = r.ReadSingle(), Y = r.ReadSingle(), Z = r.ReadSingle(), Yaw = r.ReadSingle(), Hp = r.ReadInt32() });
+            list.Add(new EnemyNet { Id = new Guid(r.ReadBytes(16)), Owned = r.ReadBoolean(), X = r.ReadSingle(), Y = r.ReadSingle(), Z = r.ReadSingle(), Yaw = r.ReadSingle(), Hp = r.ReadInt32(), Kind = r.ReadInt32() });
         lock (s_enemyInLock) s_enemyIn = list; // only the newest packet matters
         s_enemyPacketsIn++;
     }
 
     static void ApplyEnemies(List<EnemyNet> list) {
         int matched = 0;
+        var claimed = new HashSet<Guid>(s_enemyAlias.Values);
+        foreach (var e in list) if (s_enemies.ContainsKey(e.Id)) claimed.Add(e.Id);
         foreach (var e in list) {
-            if (!s_enemies.TryGetValue(e.Id, out var le)) continue;
+            if (!s_enemies.TryGetValue(e.Id, out var le)) {
+                // Spawned mid-game: the two games gave it different ids. Pair it with my unclaimed
+                // enemy of the same kind closest to where the partner says it is (within 4 m).
+                if (s_enemyAlias.TryGetValue(e.Id, out var mine) && s_enemies.TryGetValue(mine, out le)) { }
+                else {
+                    Guid best = Guid.Empty; float bestD = 16f;
+                    foreach (var kv in s_enemies) {
+                        if (claimed.Contains(kv.Key) || kv.Value.Kind != e.Kind) continue;
+                        try {
+                            var p = kv.Value.Go.Transform.Position;
+                            float d = (p.x - e.X) * (p.x - e.X) + (p.y - e.Y) * (p.y - e.Y) + (p.z - e.Z) * (p.z - e.Z);
+                            if (d < bestD) { bestD = d; best = kv.Key; }
+                        } catch { }
+                    }
+                    if (best == Guid.Empty) continue;
+                    s_enemyAlias[e.Id] = best; claimed.Add(best); s_aliasMade++;
+                    le = s_enemies[best];
+                    API.LogInfo($"[CoopNet] paired P2's enemy {e.Id.ToString().Substring(0, 8)} with mine {best.ToString().Substring(0, 8)} ({MathF.Sqrt(bestD):F1} m apart)");
+                }
+            }
             matched++;
             try {
                 // health: lowest wins
@@ -2328,6 +2361,18 @@ public class CoopNet {
                         if (e.Hp <= 0) KillEnemy(e.Id, le, mine);
                         else hp.addDamage(dmg);
                         s_enemyDamageApplied++;
+                    }
+                }
+                // target: an enemy the partner owns (it's nearer them) hunts P2's body in my game,
+                // one I own hunts me. Hate list supports several targets; find/lose switch between them.
+                if (s_enemiesTargetGhost && le.Hate != null && s_ghost != null && hp != null && hp.IsLive) {
+                    int want = e.Owned ? 1 : 0;
+                    if (le.TargetsGhost != want + 1) {
+                        try {
+                            if (want == 1) { le.Hate.find(s_ghost, app.ropeway.enemy.HateTargetInfo.FindSourceType.Sight); s_ghostTargets++; }
+                            else le.Hate.lose(s_ghost);
+                            le.TargetsGhost = want + 1;
+                        } catch { le.TargetsGhost = want + 1; }
                     }
                 }
                 // position: follow the owner
@@ -2376,6 +2421,7 @@ public class CoopNet {
     static void DrawEnemyUI() {
         if (!ImGui.TreeNode("Enemies (step 9)")) return;
         ImGui.Checkbox("Sync enemies (same zombies, health and positions on both PCs)", ref s_syncEnemies);
+        ImGui.Checkbox("Zombies nearer P2 go after P2's body (not you)", ref s_enemiesTargetGhost);
         ImGui.Checkbox("Fallback: make zombies P2 kills disappear after 4 s (use if they don't fall over)", ref s_hideStuckKills);
         ImGui.TextWrapped(s_enemyStatus);
         ImGui.Text($"Enemy packets from P2: {s_enemyPacketsIn}");
