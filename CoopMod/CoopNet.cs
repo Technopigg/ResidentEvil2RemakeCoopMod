@@ -273,6 +273,7 @@ public class CoopNet {
     static void ProcessGhostRequests() {
         if (s_scanRequested) { s_scanRequested = false; ScanPrefabs(); }
         if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); s_lastSpawnIndex = -1; } // manual removal: don't bring it back
+        if (s_partnerBodyRequested) { s_partnerBodyRequested = false; SpawnPartnerBody(); }
         int idx = s_spawnRequest;
         if (idx >= 0) { s_spawnRequest = -1; SpawnGhost(idx); }
         int li = s_loadRequest;
@@ -319,6 +320,17 @@ public class CoopNet {
     static int s_lastSpawnIndex = -1;    // so the body can come back after a save or a reconnect
     static long s_respawnAt = -1;
     static volatile bool s_peerGone, s_peerBack;
+
+    static volatile bool s_partnerBodyRequested;
+    static void SpawnPartnerBody() {
+        ScanPrefabs(); // refreshes the "ready" flags after a load
+        string want = $"ACTOR PL{(ScenarioCharacter() == Claire ? "1000" : "0000")} ";
+        int idx = s_prefabLabels.FindIndex(l => l.StartsWith(want));
+        if (idx < 0) { s_ghostStatus = $"No {want.Trim()} prefab found; press Scan survivor prefabs"; return; }
+        if (!s_prefabReady[idx]) { LoadPrefab(idx); s_ghostStatus = $"Loading {want.Trim()}; press Spawn partner body again in a few seconds"; return; }
+        DespawnGhost();
+        SpawnGhost(idx);
+    }
 
     static void SpawnGhost(int idx) {
         DespawnGhost();
@@ -647,6 +659,10 @@ public class CoopNet {
             ? $"Partner says they look like: {CharName(s_remoteAppearanceType)} (costume {s_remoteAppearanceCostume})"
             : "Partner hasn't sent their look yet (old FakePeer or old build?), so Dress body copies yours");
         if (ImGui.Button("Scan survivor prefabs")) s_scanRequested = true;
+        ImGui.SameLine();
+        if (ImGui.Button("Spawn partner body")) s_partnerBodyRequested = true;
+        ImGui.TextWrapped("Spawn partner body uses the campaign lead's skeleton (ACTOR PL0000 in Leon's campaign) dressed as the partner, "
+                        + "because the partner really plays on that skeleton, so all its animations exist. A Claire skeleton lacks Leon's banks and T-poses.");
         ImGui.SameLine();
         if (ImGui.Button("Remove body")) s_despawnRequested = true;
         ImGui.SameLine();
@@ -1489,15 +1505,93 @@ public class CoopNet {
     }
 
     // Same answer on both PCs for the same placed pickup.
-    static bool GoesToPartner(app.ropeway.item.ItemPositions ip) {
+    static uint PickupKey(app.ropeway.item.ItemPositions ip) {
         uint key;
         try { key = ip.MyGuid.mData1; }
-        catch {
+        catch { key = 0; }
+        if (key == 0) {
             var pos = (ip as IObject).As<via.Component>().GameObject.Transform.Position;
             key = (uint)((int)MathF.Round(pos.x * 10) * 73856093 ^ (int)MathF.Round(pos.y * 10) * 19349663 ^ (int)MathF.Round(pos.z * 10) * 83492791);
         }
+        return key;
+    }
+    static bool GoesToPartner(uint key) {
         key ^= key >> 16; key *= 0x45d9f3b; key ^= key >> 16; // mix so neighbouring ids still alternate fairly
         return (key & 1) == 1;
+    }
+    static bool GoesToPartner(app.ropeway.item.ItemPositions ip) => GoesToPartner(PickupKey(ip));
+
+    // ---- pickup-time split (works for items the game already placed) ----
+    // createInitializeItem turned out not to run when areas load (the test stayed at 0), so instead:
+    // every half second, while connected, look at the ammo pickups in the scene. Each one is marked
+    // "lead" or "partner" from its GUID (same on both PCs). When a partner-marked pickup disappears
+    // and my stock of that ammo went up, those rounds become the partner gun's ammo, for whoever
+    // picked it up. Lead-marked pickups stay as they are.
+    class Pickup { public app.ropeway.item.ItemPositions Ip; public int Item; public bool Partner; public bool HadChild; }
+    static readonly Dictionary<uint, Pickup> s_pickups = new();
+    static readonly Dictionary<int, int> s_ammoSeen = new();
+    static long s_lastPickupScan, s_lastPickupFullScan;
+    static int s_pickupsPartner, s_pickupsLead, s_pickupsConverted;
+    static _System.Type s_itemPosType;
+    static string s_pickupStatus = "";
+
+    static void ScanPickups(long now) {
+        if (!s_splitAmmo || s_role == Role.None) { s_pickups.Clear(); s_ammoSeen.Clear(); return; }
+        if (now - s_lastPickupScan < 500) return;
+        s_lastPickupScan = now;
+        var inv = GetInventory();
+        if (inv == null) return;
+        var map = SplitMap();
+        try {
+            if (now - s_lastPickupFullScan > 3000) { // refresh the list (area loads add and remove pickups)
+                s_lastPickupFullScan = now;
+                s_itemPosType ??= app.ropeway.item.ItemPositions.REFType.GetRuntimeType().As<_System.Type>();
+                var found = via.SceneManager.CurrentScene.findComponents(s_itemPosType);
+                var alive = new HashSet<uint>();
+                int all = 0;
+                foreach (var c in found) {
+                    if (c == null) continue;
+                    all++;
+                    var ip = (c as IObject).As<app.ropeway.item.ItemPositions>();
+                    int item = (int)ip.InitializeItemId;
+                    if (!map.ContainsKey(item)) continue;
+                    uint key = PickupKey(ip);
+                    alive.Add(key);
+                    if (!s_pickups.ContainsKey(key))
+                        s_pickups[key] = new Pickup { Ip = ip, Item = item, Partner = GoesToPartner(key), HadChild = ip.hasChild() };
+                }
+                foreach (var k in new List<uint>(s_pickups.Keys)) if (!alive.Contains(k)) s_pickups.Remove(k);
+                s_pickupsPartner = 0; s_pickupsLead = 0;
+                foreach (var pk in s_pickups.Values) { if (!pk.HadChild) continue; if (pk.Partner) s_pickupsPartner++; else s_pickupsLead++; }
+                s_pickupStatus = $"{all} item spots in the scene, {s_pickups.Count} hold paired ammo";
+            }
+            // which partner-marked pickups vanished since last look?
+            var gone = new List<int>();
+            foreach (var pk in s_pickups.Values) {
+                bool has;
+                try { has = pk.Ip.hasChild(); } catch { continue; }
+                if (pk.HadChild && !has) {
+                    API.LogInfo($"[CoopNet] pickup taken: {(app.ropeway.gamemastering.Item.ID)pk.Item} ({(pk.Partner ? "partner's" : "lead's")})");
+                    if (pk.Partner) gone.Add(pk.Item);
+                }
+                pk.HadChild = has;
+            }
+            foreach (var item in map.Keys) {
+                int count = CountItem(inv, item);
+                int last = s_ammoSeen.TryGetValue(item, out var l) ? l : count;
+                if (gone.Contains(item) && count > last) {
+                    int picked = count - last;
+                    if (s_expectedAmmo.TryGetValue(item, out int gift)) { int g = Math.Min(gift, picked); picked -= g; s_expectedAmmo[item] = gift - g; }
+                    if (picked > 0) {
+                        inv.reduceSlot((app.ropeway.gamemastering.Item.ID)item, picked);
+                        ConvertAmmo(item, picked, inv);
+                        s_pickupsConverted++;
+                        count = CountItem(inv, item);
+                    }
+                }
+                s_ammoSeen[item] = count;
+            }
+        } catch (Exception e) { s_pickupStatus = "Pickup scan failed: " + e.Message; }
     }
 
     [MethodHook(typeof(app.ropeway.item.ItemPositions), nameof(app.ropeway.item.ItemPositions.createInitializeItem), MethodHookType.Pre, false)]
@@ -1524,7 +1618,8 @@ public class CoopNet {
         ImGui.Text($"Campaign: {CharName(scen)}.  You play: {CharName(MyCharacter())}.  Partner looks like: {CharName(s_remoteAppearanceType)}");
         ImGui.Checkbox("I play the partner character (on automatically when you Join)", ref s_playAsPartner);
         ImGui.Checkbox("Split ammo pickups: every other one is the partner's ammo (both PCs need this on)", ref s_splitAmmo);
-        ImGui.Text($"Ammo pickups this session: {s_splitDone} turned into partner ammo, {s_splitKept} kept. Applies to areas loaded after connecting.");
+        ImGui.Text($"Ammo pickups nearby: {s_pickupsPartner} are the partner's, {s_pickupsLead} are the lead's. Converted so far: {s_pickupsConverted}");
+        if (s_pickupStatus.Length > 0) ImGui.Text(s_pickupStatus);
         if (s_charStatus.Length > 0) ImGui.Text(s_charStatus);
         ImGui.Text("Counterpart guns:");
         foreach (var p in s_gunPairs) ImGui.BulletText($"{p.label}  ammo x{p.ratio}");
@@ -1534,5 +1629,6 @@ public class CoopNet {
     static void UpdateCharacters(long now) {
         KeepSelfDressed(now);
         KeepGhostDressed();
+        ScanPickups(now);
     }
 }
