@@ -76,6 +76,8 @@ Menu: Co-op Net > "Items and ammo".
   (untick "Answer ammo requests automatically" to decide yourself). **F6** sends P2 ammo for *their* gun.
 - **Weapon finds**: the first time a gun appears in your inventory this session, P2 is told and gets
   a different gun that uses the same ammo (or the same gun, or nothing; set in the menu).
+- **Ask before taking gifts** (menu, off by default): each gift waits for **F7** take or **F8** send back
+  (or the Take / Send back buttons). A cutscene prompt gets F7/F8 first; an offer unanswered for 30 s is taken.
 - On-screen messages appear at the top of the screen for 5 seconds.
 
 FakePeer keys for testing: `a` ask the game for ammo, `g` give the game 10 rounds, `w` pretend FakePeer

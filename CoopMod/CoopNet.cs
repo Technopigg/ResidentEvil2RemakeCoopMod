@@ -1043,6 +1043,7 @@ public class CoopNet {
         long now = s_clock.ElapsedMilliseconds;
         lock (s_toastLock) { s_toasts.RemoveAll(t => t.until < now); foreach (var t in s_toasts) lines.Add(t.text); }
         if (s_cutscenePrompt) lines.Add($"P2 is in a cutscene ({s_partnerCutsceneName}).  F7: join them   F8: stay here");
+        else { var offer = GiftOfferLine(); if (offer != null) lines.Add(offer); }
         if (lines.Count == 0 || !s_showToasts) return;
         // Only calls already proven safe by the P2 marker: the first toast build used
         // GetForegroundDrawList + CalcTextSize and crashed the game the moment it drew.
@@ -1309,25 +1310,10 @@ public class CoopNet {
             }
             case EvItemGift: {
                 byte kind = r.ReadByte(); int id = r.ReadInt32(); int number = r.ReadInt32(); int bullet = r.ReadInt32(); string name = r.ReadString();
-                if (kind == GiftWeapon) {
-                    s_weaponsFromPartner.Add(id);
-                    if (AddWeapon(id, bullet, number)) Toast($"P2 gave you {name}");
-                    else {
-                        s_weaponsFromPartner.Remove(id);
-                        SendEvent(EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(number); w.Write(bullet); w.Write(name); });
-                        Toast($"No room for {name}, sent it back");
-                    }
-                } else {
-                    s_expectedAmmo[id] = (s_expectedAmmo.TryGetValue(id, out var e0) ? e0 : 0) + number;
-                    int got = AddItem(id, number);
-                    if (got > 0) Toast($"P2 gave you {name} x{got}");
-                    if (got > 0 && id >= FirstKeyItemId) NotePartnerKey(id, -got);
-                    if (got < number) {
-                        int back = number - got;
-                        SendEvent(EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(back); w.Write(bullet); w.Write(name); });
-                        Toast($"No room for {back} {name}, sent back");
-                    }
-                }
+                if (s_askBeforeAccept) {
+                    s_giftOffers.Add((kind, id, number, bullet, name, s_clock.ElapsedMilliseconds + 30000));
+                    API.LogInfo($"[CoopNet] P2 offers {name} x{number}, waiting for F7/F8");
+                } else AcceptGift(kind, id, number, bullet, name);
                 break;
             }
             case EvGiftRefused: {
@@ -1357,6 +1343,49 @@ public class CoopNet {
         }
     }
 
+    // Gifts land straight in your inventory unless "Ask before taking gifts" is on: then each one waits
+    // for F7 (take) or F8 (send back). A cutscene prompt, if showing, gets those keys first.
+    // An offer nobody answers within 30 s is taken, so items never vanish.
+    static bool s_askBeforeAccept;
+    static volatile int s_giftAnswer;
+    static readonly List<(byte kind, int id, int number, int bullet, string name, long until)> s_giftOffers = new();
+    static string GiftOfferLine() => s_giftOffers.Count == 0 ? null
+        : $"P2 offers {s_giftOffers[0].name}{(s_giftOffers[0].kind == GiftWeapon ? "" : $" x{s_giftOffers[0].number}")}.  F7: take   F8: send back" + (s_giftOffers.Count > 1 ? $"   (+{s_giftOffers.Count - 1} more)" : "");
+    static void AnswerGift(bool take) {
+        if (s_giftOffers.Count == 0) return;
+        var g = s_giftOffers[0]; s_giftOffers.RemoveAt(0);
+        if (take) AcceptGift(g.kind, g.id, g.number, g.bullet, g.name);
+        else {
+            SendEvent(EvGiftRefused, w => { w.Write(g.kind); w.Write(g.id); w.Write(g.number); w.Write(g.bullet); w.Write(g.name); });
+            Toast($"Sent {g.name} back to P2");
+        }
+    }
+    static void ExpireGiftOffers(long now) {
+        while (s_giftOffers.Count > 0 && now > s_giftOffers[0].until) { Toast("No answer, taking it"); AnswerGift(true); }
+    }
+
+    static void AcceptGift(byte kind, int id, int number, int bullet, string name) {
+        if (kind == GiftWeapon) {
+            s_weaponsFromPartner.Add(id);
+            if (AddWeapon(id, bullet, number)) Toast($"P2 gave you {name}");
+            else {
+                s_weaponsFromPartner.Remove(id);
+                SendEvent(EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(number); w.Write(bullet); w.Write(name); });
+                Toast($"No room for {name}, sent it back");
+            }
+        } else {
+            s_expectedAmmo[id] = (s_expectedAmmo.TryGetValue(id, out var e0) ? e0 : 0) + number;
+            int got = AddItem(id, number);
+            if (got > 0) Toast($"P2 gave you {name} x{got}");
+            if (got > 0 && id >= FirstKeyItemId) NotePartnerKey(id, -got);
+            if (got < number) {
+                int back = number - got;
+                SendEvent(EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(back); w.Write(bullet); w.Write(name); });
+                Toast($"No room for {back} {name}, sent back");
+            }
+        }
+    }
+
     // ---------------- hotkeys (Win32, only while the game window is focused) ----------------
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -1378,8 +1407,8 @@ public class CoopNet {
         s_f5Down = f5; s_f6Down = f6;
         bool f7 = focused && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
         bool f8 = focused && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        if (f7 && !s_f7Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(true); }
-        if (f8 && !s_f8Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(false); }
+        if (f7 && !s_f7Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(true); else AnswerGift(true); }
+        if (f8 && !s_f8Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(false); else AnswerGift(false); }
         s_f7Down = f7; s_f8Down = f8;
     }
 
@@ -1387,6 +1416,13 @@ public class CoopNet {
     static void DrawItemsUI() {
         if (!ImGui.TreeNode("Items and ammo (step 5)")) return;
         ImGui.Text("F5: ask P2 for ammo for your gun.  F6: send P2 ammo for their gun.");
+        ImGui.Checkbox("Ask before taking gifts (F7 take, F8 send back)", ref s_askBeforeAccept);
+        if (s_giftOffers.Count > 0) {
+            ImGui.Text(GiftOfferLine());
+            if (ImGui.Button("Take##gift")) s_giftAnswer = 1; // answered on the game thread
+            ImGui.SameLine();
+            if (ImGui.Button("Send back##gift")) s_giftAnswer = 2;
+        }
         ImGui.Checkbox("Answer ammo requests automatically (up to half your stock)", ref s_autoShareAmmo);
         ImGui.SliderFloat("Hand-over range (m, 0 = anywhere)", ref s_giveRange, 0f, 20f, "%.0f");
         ImGui.Checkbox("Show on-screen messages (turn off if the game crashes when one appears)", ref s_showToasts);
@@ -2677,6 +2713,8 @@ public class CoopNet {
     static void UpdateCutscenes(long now) {
         if (s_teleportRequested) DoTeleport();
         if (s_cutscenePrompt && now > s_promptUntil) s_cutscenePrompt = false;
+        if (s_giftAnswer != 0) { AnswerGift(s_giftAnswer == 1); s_giftAnswer = 0; }
+        ExpireGiftOffers(now);
         // hide P2's body while a cutscene plays on my screen
         if (s_ghost != null) {
             bool hide = s_inCutscene;
