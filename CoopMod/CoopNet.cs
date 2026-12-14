@@ -2053,6 +2053,18 @@ public class CoopNet {
                 case 3: s_testStatus = SpawnPickup(s_testItemId, s_testCount); break;
                 case 4: { int shells = BulletItemForWeapon(11); s_testStatus = shells == 0 ? "Couldn't find the shotgun shell item" : SpawnPickup(shells, 5); break; }
                 case 6: ScanItemNames(); break;
+                case 7: { // what picking up a partner-marked shell box does, without a world object
+                    int shells = BulletItemForWeapon(11);
+                    var inv = GetInventory();
+                    if (shells == 0 || inv == null) { s_testStatus = "No shotgun shell item or no inventory"; break; }
+                    int got = AddItem(shells, 5);
+                    if (got <= 0) { s_testStatus = "No room for shells"; break; }
+                    inv.reduceSlot((app.ropeway.gamemastering.Item.ID)shells, got);
+                    ConvertAmmo(shells, got, inv);
+                    s_pickupsConverted++;
+                    s_testStatus = $"Simulated picking up {got} partner-marked shells";
+                    break;
+                }
                 case 5: NotePartnerKey(s_testItemId, 1); s_testStatus = $"P2 now 'holds' {DescribeItem(s_testItemId, 0)} (for the disconnect test)"; break;
             }
         } catch (Exception e) { s_testStatus = "Test action failed: " + e.Message; }
@@ -2081,8 +2093,13 @@ public class CoopNet {
         var here = Vec(s_localX + fx, s_localY + 0.05f, s_localZ + fz);
         s_lastWorldFull = 0; s_lastPickupFullScan = 0; // let the trackers see it straight away
         if (same != null) {
-            (same as IObject).As<via.Component>().GameObject.Transform.Position = here;
+            // The visible box is a separate child object created at load: move it too.
+            var go = (same as IObject).As<via.Component>().GameObject;
+            var child = same.getChild();
+            go.Transform.Position = here;
+            if (child != null) child.Transform.Position = here;
             try { same.updateLocation(); } catch { }
+            API.LogInfo($"[CoopNet] moved pickup spot{(child != null ? " and its item object" : " (no item object found)")}");
             return $"Brought a {DescribeItem(item, 0)} pickup from {MathF.Sqrt(bestD):F0} m away to you";
         }
         if (empty == null) return "No pickup of that item and no empty item spot in the loaded areas";
@@ -2140,6 +2157,7 @@ public class CoopNet {
         ImGui.SameLine(); if (ImGui.Button("Add to item box")) s_testAction = 2;
         ImGui.SameLine(); if (ImGui.Button("Drop in front of me")) s_testAction = 3;
         if (ImGui.Button("Drop a box of shotgun shells in front of me")) s_testAction = 4;
+        ImGui.SameLine(); if (ImGui.Button("Simulate picking up a partner-marked shell box")) s_testAction = 7;
         if (ImGui.Button("Pretend P2 picked up this item (key item test)")) s_testAction = 5;
         ImGui.TextWrapped("Ids: 1-39 are ammo-type items, 40-66 healing and crafting, 67 and up key items (names show as the game's internal codes until added).");
         if (s_testStatus.Length > 0) ImGui.TextWrapped(s_testStatus);
