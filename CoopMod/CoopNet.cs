@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 6; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync
+    const int ProtocolVersion = 7; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -79,7 +79,7 @@ public class CoopNet {
     static float s_markerNdcX, s_markerNdcY, s_markerDist;
 
     [PluginEntryPoint]
-    public static void Main() => API.LogInfo("[CoopNet] loaded");
+    public static void Main() { LoadBoxed(); API.LogInfo("[CoopNet] loaded"); }
 
     [PluginExitPoint]
     public static void Unload() {
@@ -211,10 +211,13 @@ public class CoopNet {
         if (s_peerGone) {
             s_peerGone = false;
             if (s_ghost != null) { int keep = s_lastSpawnIndex; DespawnGhost(); s_lastSpawnIndex = keep; Toast("P2 left; body removed"); }
+            s_boxKeysRequested = true;
         }
+        if (s_boxKeysRequested) { s_boxKeysRequested = false; BoxPartnerKeys(); }
         if (s_peerBack) {
             s_peerBack = false;
             if (s_ghost == null && s_lastSpawnIndex >= 0) s_respawnAt = now + 500;
+            SendBoxedKeys();
         }
         if (s_respawnAt >= 0 && now >= s_respawnAt) {
             s_respawnAt = -1;
@@ -772,6 +775,7 @@ public class CoopNet {
         s_recvThread = null;
         lock (s_lock) s_peer = null;
         s_role = Role.None;
+        s_boxKeysRequested = true; // I'm going solo: the partner's key items go to my item box
         s_lastHeardMs = -1;
         s_pingMs = -1;
         s_remoteHasPlayer = false;
@@ -939,7 +943,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1276,6 +1280,12 @@ public class CoopNet {
             case EvPickupTaken: {
                 uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
                 PartnerTookPickup(key, item, wt);
+                break;
+            }
+            case EvKeysBoxed: {
+                int n = r.ReadInt32(); var list = new Dictionary<int, int>();
+                for (int i = 0; i < n; i++) { int id = r.ReadInt32(); list[id] = r.ReadInt32(); }
+                DropKeysPartnerBoxed(list);
                 break;
             }
             case EvItemGift: {
@@ -1756,16 +1766,81 @@ public class CoopNet {
         int n = (s_partnerKeys.TryGetValue(item, out var c) ? c : 0) + delta;
         if (n <= 0) s_partnerKeys.Remove(item); else s_partnerKeys[item] = n;
     }
-    static bool PartnerAway() => s_role == Role.None || s_status.Contains("timed out") || s_status.Contains("disconnected");
-    static volatile bool s_claimKeysRequested;
-    static void ClaimPartnerKeys() {
-        int total = 0;
+    // ---- disconnect fallback: the partner's key items land in my item box ----
+    // When P2 leaves (timeout, Bye, or I disconnect), every key item they held is added to my item
+    // box so I can carry on solo. The list is kept on disk; when P2 comes back I send it, and their
+    // game removes those items from their inventory, so each key item still exists only once.
+    static volatile bool s_boxKeysRequested;
+    static readonly Dictionary<int, int> s_boxedForPartner = new();
+    static string BoxedFile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RE2Coop", "boxed_keys.txt");
+
+    static void LoadBoxed() {
+        try {
+            if (!File.Exists(BoxedFile)) return;
+            foreach (var line in File.ReadAllLines(BoxedFile)) {
+                var parts = line.Split(' ');
+                if (parts.Length == 2 && int.TryParse(parts[0], out int id) && int.TryParse(parts[1], out int n)) s_boxedForPartner[id] = n;
+            }
+        } catch { }
+    }
+    static void SaveBoxed() {
+        try {
+            Directory.CreateDirectory(Path.GetDirectoryName(BoxedFile));
+            var lines = new List<string>();
+            foreach (var kv in s_boxedForPartner) lines.Add($"{kv.Key} {kv.Value}");
+            File.WriteAllLines(BoxedFile, lines);
+        } catch (Exception e) { API.LogError("[CoopNet] couldn't save boxed key list: " + e.Message); }
+    }
+
+    static bool PutInItemBox(int item, int count) {
+        var im = API.GetManagedSingletonT<app.ropeway.gamemastering.InventoryManager>();
+        if (im == null) return false;
+        try {
+            var mo = app.ropeway.gamemastering.InventoryManager.StockItem.REFType.CreateInstance(0);
+            var st = (mo as IObject).As<app.ropeway.gamemastering.InventoryManager.StockItem>();
+            st.setStock((app.ropeway.gamemastering.Item.ID)item, (app.ropeway.EquipmentDefine.WeaponType)0, (app.ropeway.gamemastering.Item.ID)0, count);
+            if (im.addStock(st)) return true;
+        } catch (Exception e) { API.LogInfo("[CoopNet] addStock failed, trying the typewriter path: " + e.Message); }
+        try { im.addSelectedStockForTypeWriter((app.ropeway.gamemastering.Item.ID)item, count); return true; }
+        catch (Exception e) { API.LogError("[CoopNet] item box add failed: " + e.Message); return false; }
+    }
+
+    static void BoxPartnerKeys() {
+        if (s_partnerKeys.Count == 0) return;
+        var names = new List<string>();
         foreach (var kv in new Dictionary<int, int>(s_partnerKeys)) {
-            int got = AddItem(kv.Key, kv.Value);
-            total += got;
-            NotePartnerKey(kv.Key, -got);
+            if (PutInItemBox(kv.Key, kv.Value)) {
+                s_boxedForPartner[kv.Key] = (s_boxedForPartner.TryGetValue(kv.Key, out var c) ? c : 0) + kv.Value;
+                s_partnerKeys.Remove(kv.Key);
+                names.Add(DescribeItem(kv.Key, 0));
+            } else if (AddItem(kv.Key, kv.Value) > 0) { // last resort: straight into my inventory
+                s_boxedForPartner[kv.Key] = (s_boxedForPartner.TryGetValue(kv.Key, out var c2) ? c2 : 0) + kv.Value;
+                s_partnerKeys.Remove(kv.Key);
+                names.Add(DescribeItem(kv.Key, 0) + " (inventory)");
+            }
         }
-        Toast(total > 0 ? $"Took copies of {total} key items P2 was holding" : "Nothing taken (inventory full?)");
+        SaveBoxed();
+        if (names.Count > 0) Toast("P2 left. Their key items are in your item box: " + string.Join(", ", names));
+    }
+
+    // P2 is back: tell them which of their key items I boxed, so they drop their copies.
+    static void SendBoxedKeys() {
+        if (s_boxedForPartner.Count == 0) return;
+        var list = new Dictionary<int, int>(s_boxedForPartner);
+        SendEvent(EvKeysBoxed, w => { w.Write(list.Count); foreach (var kv in list) { w.Write(kv.Key); w.Write(kv.Value); } });
+        s_boxedForPartner.Clear();
+        SaveBoxed();
+    }
+
+    static void DropKeysPartnerBoxed(Dictionary<int, int> list) {
+        var inv = GetInventory();
+        var names = new List<string>();
+        foreach (var kv in list) {
+            int have = inv == null ? 0 : CountItem(inv, kv.Key);
+            if (have > 0) inv.reduceSlot((app.ropeway.gamemastering.Item.ID)kv.Key, Math.Min(have, kv.Value));
+            names.Add(DescribeItem(kv.Key, 0));
+        }
+        Toast("While you were away, P2 kept your key items (in their item box): " + string.Join(", ", names));
     }
 
     // Solo test: act as if P2 picked up the item spot nearest to me.
@@ -1792,10 +1867,8 @@ public class CoopNet {
         if (ImGui.Button("Test: pretend P2 took the nearest item")) s_fakeTakeRequested = true;
         ImGui.Text(s_partnerKeys.Count == 0 ? "P2 holds no key items." :
             "P2 holds: " + string.Join(", ", System.Linq.Enumerable.Select(s_partnerKeys, kv => $"{DescribeItem(kv.Key, 0)} x{kv.Value}")));
-        if (s_partnerKeys.Count > 0 && PartnerAway()) {
-            ImGui.Text("P2 is gone and was holding key items. So you don't get stuck:");
-            if (ImGui.Button("Take copies of P2's key items")) s_claimKeysRequested = true;
-        }
+        ImGui.Text("If P2 leaves, their key items go to your item box automatically.");
+        if (s_boxedForPartner.Count > 0) ImGui.Text($"Boxed for P2 while they were away: {s_boxedForPartner.Count} kinds (they'll drop their copies when they reconnect)");
         ImGui.TreePop();
     }
 
@@ -1819,6 +1892,5 @@ public class CoopNet {
         ScanPickups(now);
         ScanWorldItems(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
-        if (s_claimKeysRequested) { s_claimKeysRequested = false; ClaimPartnerKeys(); }
     }
 }

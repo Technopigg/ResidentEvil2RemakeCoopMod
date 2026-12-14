@@ -114,8 +114,11 @@ The host plays the campaign's lead; joining ticks "I play the partner character"
 - When one player picks something up, the other player's copy disappears too. Key items (item ids 67
   and up) stay single: whoever picked it up holds it, and passes it over with Give when the other needs it.
 - Hand-over range: Give, F5 and F6 only work within 3 m of each other (slider in Items and ammo; 0 = anywhere).
-- Safety net: each side remembers which key items the partner holds. If the partner times out or
-  disconnects, World items offers "Take copies of P2's key items" so nobody is stranded.
+- Disconnect fallback (protocol v7): each side remembers which key items the partner holds. If the
+  partner times out, quits, or you press Disconnect, those key items are put in your item box so you
+  can carry on solo. The list is saved to %LOCALAPPDATA%\RE2Coop\boxed_keys.txt; when the partner
+  reconnects it is sent to them and their game removes those items from their inventory, so each key
+  item still exists once.
 - Known gap: door and lock state is not synced yet, so a door one player unlocks is still locked in the
   other's world (they need the key passed to them). Door sync is the next piece.
 - Pickups in areas the other player hasn't loaded yet are remembered and removed when that area loads.
