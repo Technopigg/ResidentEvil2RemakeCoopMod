@@ -7,7 +7,7 @@ plays the partner, Claire, and joins your game. Both of you stay on Game Pass.
 
 Your friend doesn't need Rider. On each PC:
 
-1. Install the **.NET 10 runtime** (x64) from https://dotnet.microsoft.com/download.
+1. Install the **.NET 10 Desktop Runtime** (Windows x64) from https://dotnet.microsoft.com/download/dotnet/10.0.
 2. Find the game folder: Xbox app > Resident Evil 2 > ... > Manage > Files > Browse. The exe is in `Content`.
 3. Copy REFramework nightly `dinput8.dll` into `Content`, and the C# API files from `csharp-api.zip`
    into `Content\reframework\plugins` (the same files the host already has).
