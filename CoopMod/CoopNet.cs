@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 16; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate; 16: revive carries position
+    const int ProtocolVersion = 17; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate; 16: revive carries position; 17: save sync
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -198,10 +198,72 @@ public class CoopNet {
     // Saving with an extra character in the world can break a run (HUNK'y Friend warns about this),
     // so the body is removed just before any game save and put back a few seconds later.
     [MethodHook(typeof(app.ropeway.gamemastering.SaveDataManager), nameof(app.ropeway.gamemastering.SaveDataManager.requestSaveGameData), MethodHookType.Pre, false)]
-    static PreHookResult OnSaveRequested(Span<ulong> args) { RemoveBodyForSave("save"); return PreHookResult.Continue; }
+    static PreHookResult OnSaveRequested(Span<ulong> args) {
+        // Host-only saves: the guest's typewriter is refused (the game shows its own "couldn't save"),
+        // and the host is asked to save. When the host saves, the guest's game autosaves at the same
+        // moment, so both PCs keep a save from the same point.
+        if (!s_unloaded && s_hostOnlySaves && s_role == Role.Guest && s_remoteHasPlayer) {
+            s_guestSaveBlocked = true;
+            return PreHookResult.Skip;
+        }
+        RemoveBodyForSave("save");
+        if (!s_unloaded && s_role == Role.Host && s_remoteHasPlayer) s_tellSaved = true;
+        return PreHookResult.Continue;
+    }
+    static bool s_hostOnlySaves = true, s_syncSaving, s_joinHostAfterLoad = true;
+    static volatile bool s_guestSaveBlocked, s_tellSaved, s_syncSaveRequested;
+    static ulong s_lastPlayerAddr;
+    static long s_playerChangedAt = -1, s_nextGhostCheck;
+
+    static void UpdateSaves(long now) {
+        if (s_guestSaveBlocked) {
+            s_guestSaveBlocked = false;
+            Toast("Only the host saves in co-op. Asked P2 to save; your game saves when theirs does");
+            SendEvent(EvSave, w => w.Write((byte)1)); // 1 = please save
+        }
+        if (s_tellSaved) { s_tellSaved = false; SendEvent(EvSave, w => w.Write((byte)0)); } // 0 = I saved
+        if (s_syncSaveRequested) {
+            s_syncSaveRequested = false;
+            try {
+                s_syncSaving = true;
+                bool ok = API.GetManagedSingletonT<app.ropeway.gamemastering.SaveDataManager>().requestSaveGameDataAuto();
+                Toast(ok ? "P2 saved, so your game saved too (autosave slot)" : "P2 saved, but your autosave was refused");
+                API.LogInfo("[CoopNet] synced autosave: " + ok);
+            } catch (Exception e) { API.LogInfo("[CoopNet] synced autosave failed: " + e.Message); }
+            finally { s_syncSaving = false; }
+        }
+        // after a load or a respawn the player object is new: the guest goes back to the host
+        try {
+            var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            ulong addr = player != null ? (player as IObject).GetAddress() : 0;
+            if (addr != 0 && addr != s_lastPlayerAddr) {
+                if (s_lastPlayerAddr != 0) { s_playerChangedAt = now; API.LogInfo("[CoopNet] new player object (load or respawn)"); }
+                s_lastPlayerAddr = addr;
+            }
+        } catch { }
+        if (s_playerChangedAt >= 0 && now - s_playerChangedAt > 3000) {
+            s_playerChangedAt = -1;
+            if (s_joinHostAfterLoad && s_role == Role.Guest && s_remoteHasPlayer) {
+                float dx = s_remoteX - s_localX, dz = s_remoteZ - s_localZ;
+                if (dx * dx + dz * dz > 20f * 20f) { RequestTeleport(s_remoteX, s_remoteY, s_remoteZ); Toast("Loaded: joining P2"); }
+            }
+        }
+        // the body goes with the old scene on a load: notice and bring it back
+        if (s_ghost != null && now >= s_nextGhostCheck) {
+            s_nextGhostCheck = now + 1000;
+            bool lost = false;
+            try { var t = s_ghost.Transform; if (t == null) lost = true; } catch { lost = true; }
+            if (lost) {
+                int keep = s_lastSpawnIndex;
+                s_ghost = null; s_spawned.Clear(); s_borrowedBanks = false;
+                s_lastSpawnIndex = keep; s_respawnAt = now + 2000;
+                API.LogInfo("[CoopNet] P2's body was removed by a scene change; respawning");
+            }
+        }
+    }
 
     [MethodHook(typeof(app.ropeway.gamemastering.SaveDataManager), nameof(app.ropeway.gamemastering.SaveDataManager.requestSaveGameDataAuto), MethodHookType.Pre, false)]
-    static PreHookResult OnAutoSaveRequested(Span<ulong> args) { RemoveBodyForSave("autosave"); return PreHookResult.Continue; }
+    static PreHookResult OnAutoSaveRequested(Span<ulong> args) { RemoveBodyForSave(s_syncSaving ? "save with P2" : "autosave"); return PreHookResult.Continue; }
 
     static void RemoveBodyForSave(string what) {
         try {
@@ -960,7 +1022,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1306,6 +1368,12 @@ public class CoopNet {
             case EvNotice:
                 Toast(r.ReadString());
                 break;
+            case EvSave: {
+                byte what = r.ReadByte();
+                if (what == 0 && s_role == Role.Guest) s_syncSaveRequested = true;
+                else if (what == 1) Toast("P2 wants to save: use a typewriter to save for both of you");
+                break;
+            }
             case EvDowned: {
                 byte state = r.ReadByte(); // 0 up again, 1 downed, 2 bled out
                 PartnerDownedChanged(state);
@@ -1510,7 +1578,7 @@ public class CoopNet {
             if (s_tradePrompt && (e || (padHit & PadA) != 0)) { s_tradeOpen = true; s_tradeSel = 0; }
             return;
         }
-        int rows = 2; lock (s_slotViewLock) rows += s_slotView.Count;
+        int rows = 3; lock (s_slotViewLock) rows += s_slotView.Count;
         if (up || (padHit & PadUp) != 0) s_tradeSel = (s_tradeSel + rows - 1) % rows;
         if (down || (padHit & PadDown) != 0) s_tradeSel = (s_tradeSel + 1) % rows;
         if (left || (padHit & PadLeft) != 0) s_tradeAmount = (s_tradeAmount + 2) % 3;
@@ -1522,8 +1590,9 @@ public class CoopNet {
     static void TradeAct() {
         if (s_tradeSel == 0) { RequestAmmo(); return; }
         if (s_tradeSel == 1) { GiveAmmoToPartner(s_remoteMainBullet, AmmoAskAmount, false); return; }
+        if (s_tradeSel == 2) { s_tradeOpen = false; OpenTradeBox(); return; }
         (int index, string name, int number, bool weapon) v;
-        lock (s_slotViewLock) { if (s_tradeSel - 2 >= s_slotView.Count) return; v = s_slotView[s_tradeSel - 2]; }
+        lock (s_slotViewLock) { if (s_tradeSel - 3 >= s_slotView.Count) return; v = s_slotView[s_tradeSel - 3]; }
         s_giveCount = v.weapon ? 0 : s_tradeAmount == 0 ? 1 : s_tradeAmount == 1 ? Math.Max(1, v.number / 2) : v.number;
         s_giveSlotRequest = v.index; // done on the game thread next update, same as the menu's Give buttons
     }
@@ -1559,7 +1628,7 @@ public class CoopNet {
             dl.AddText(new System.Numerics.Vector2(p.X + 28f, p.Y - 7f), white, "Trade");
             return;
         }
-        var rows = new List<string> { "Ask P2 for ammo", "Send P2 ammo for their gun" };
+        var rows = new List<string> { "Ask P2 for ammo", "Send P2 ammo for their gun", "Open the trade box (item box screen)" };
         lock (s_slotViewLock) foreach (var v in s_slotView)
             rows.Add(v.weapon ? $"Give {v.name}" : $"Give {v.name}  (have {v.number})");
         if (s_tradeSel >= rows.Count) s_tradeSel = rows.Count - 1;
@@ -1574,6 +1643,113 @@ public class CoopNet {
         }
         string help = s_padUsed ? "D-pad: choose / amount    A: do it    B: close" : "Arrows: choose / amount    Enter: do it    Backspace or E: close";
         dl.AddText(new System.Numerics.Vector2(x + 12f, y + h - 24f), dim, help);
+    }
+
+    // ---------------- trade box: the game's own item box screen ----------------
+    // The game opens its item box with GUIMaster.openInventoryItemBoxMode(ref list of StockItem):
+    // your inventory on one side, the box list on the other. The trade box opens that same screen
+    // with an empty list of our own. Whatever you move into it goes to P2 when you close it,
+    // with the game's own icons, cursor and controls. (Experimental: every step is logged.)
+    // The real item box's list is also logged when you open one, to learn its exact type.
+    const int TradeBoxSlots = 8;
+    static ManagedObject s_tradeBoxList;
+    static readonly List<ManagedObject> s_tradeBoxItems = new();
+    static bool s_tradeBoxOpen;
+    static long s_tradeBoxOpenedAt;
+    static string s_boxListType, s_tradeBoxStatus = "";
+
+    [MethodHook(typeof(app.ropeway.gui.GUIMaster), nameof(app.ropeway.gui.GUIMaster.openInventoryItemBoxMode), MethodHookType.Pre, false)]
+    static PreHookResult OnItemBoxOpen(Span<ulong> args) {
+        try {
+            if (s_unloaded || args.Length < 3 || args[2] == 0) return PreHookResult.Continue;
+            ulong listAddr = (ulong)System.Runtime.InteropServices.Marshal.ReadInt64((IntPtr)(long)args[2]); // ref: pointer to the variable
+            if (!ManagedObject.IsManagedObject(listAddr)) { API.LogInfo($"[CoopNet] item box opened, list arg not an object ({listAddr:X})"); return PreHookResult.Continue; }
+            var list = ManagedObject.ToManagedObject(listAddr);
+            var td = list.GetTypeDefinition();
+            s_boxListType ??= td?.FullName;
+            object count = null; try { count = list.Call("get_Count", new object[0]); } catch { }
+            API.LogInfo($"[CoopNet] item box opened: list type {td?.FullName}, {count} entries{(s_tradeBoxOpen ? " (trade box)" : "")}");
+        } catch (Exception e) { API.LogInfo("[CoopNet] item box open log failed: " + e.Message); }
+        return PreHookResult.Continue;
+    }
+
+    static void OpenTradeBox() {
+        if (s_role == Role.None) { Toast("Not connected"); return; }
+        if (s_tradeBoxOpen) return;
+        var steps = new List<string>();
+        try {
+            var tdb = TDB.Get();
+            var listTd = (s_boxListType != null ? tdb.FindType(s_boxListType) : null)
+                      ?? tdb.FindType("System.Collections.Generic.List`1<app.ropeway.gamemastering.InventoryManager.StockItem>");
+            if (listTd == null) { Toast("Trade box: list type not found (open a real item box once, then try again)"); API.LogInfo("[CoopNet] trade box: no list type"); return; }
+            steps.Add("list type " + listTd.FullName);
+            var list = listTd.CreateInstance(0).Globalize();
+            try { listTd.FindMethod(".ctor")?.Invoke(list, new object[0]); steps.Add("list ctor"); } catch (Exception e) { steps.Add("list ctor failed: " + e.Message); }
+            var elTd = tdb.FindType("app.ropeway.gamemastering.InventoryManager.StockItem");
+            s_tradeBoxItems.Clear();
+            for (int i = 0; i < TradeBoxSlots; i++) {
+                var el = elTd.CreateInstance(0).Globalize();
+                try { elTd.FindMethod(".ctor")?.Invoke(el, new object[0]); } catch { }
+                el.As<app.ropeway.gamemastering.InventoryManager.StockItem>().setBlank();
+                list.Call("Add", new object[] { el });
+                s_tradeBoxItems.Add(el);
+            }
+            object n = list.Call("get_Count", new object[0]);
+            steps.Add($"{n} blank slots");
+            s_tradeBoxList = list;
+            var gm = API.GetManagedSingletonT<app.ropeway.gui.GUIMaster>();
+            s_tradeBoxOpen = true; s_tradeBoxOpenedAt = s_clock.ElapsedMilliseconds;
+            (gm as IObject).Call("openInventoryItemBoxMode", new object[] { list });
+            steps.Add("opened");
+            Toast("Trade box: move items into the box to give them to P2, then close it");
+        } catch (Exception e) {
+            steps.Add("failed: " + e.Message);
+            s_tradeBoxOpen = false;
+            Toast("Trade box couldn't open (see log); use the trade list instead");
+        }
+        s_tradeBoxStatus = string.Join(", ", steps);
+        API.LogInfo("[CoopNet] trade box: " + s_tradeBoxStatus);
+    }
+
+    static void UpdateTradeBox(long now) {
+        if (!s_tradeBoxOpen || now - s_tradeBoxOpenedAt < 700) return;
+        bool busy = true;
+        try { busy = API.GetManagedSingletonT<app.ropeway.gui.GUIMaster>().isBusyItemBox(); } catch { }
+        if (busy) return;
+        s_tradeBoxOpen = false;
+        int sent = 0;
+        // read the list itself: the screen may have put new entries in place of ours
+        var entries = new List<IObject>();
+        try {
+            int cnt = Convert.ToInt32(s_tradeBoxList.Call("get_Count", new object[0]));
+            for (int i = 0; i < cnt; i++) if (s_tradeBoxList.Call("get_Item", new object[] { i }) is IObject o) entries.Add(o);
+        } catch (Exception e) { API.LogInfo("[CoopNet] trade box read failed, using our own slots: " + e.Message); entries.Clear(); foreach (var el0 in s_tradeBoxItems) entries.Add(el0); }
+        foreach (var el in entries) {
+            try {
+                var d = el.As<app.ropeway.gamemastering.InventoryManager.ItemData>();
+                if (d.isBlank()) continue;
+                var it = d.DefaultItem;
+                string name = d.getName() ?? "item";
+                if (d.isWeaponMain()) {
+                    int wt = (int)it.WeaponId, bullet = (int)it.BulletId, rounds = it.Count;
+                    SendEvent(EvItemGift, w => { w.Write(GiftWeapon); w.Write(wt); w.Write(rounds); w.Write(bullet); w.Write(name); },
+                              () => s_failed.Enqueue(() => { AddWeapon(wt, bullet, rounds); Toast($"{name} couldn't be sent, kept it"); }));
+                } else {
+                    int id = (int)it.ItemId, count = it.Count;
+                    SendEvent(EvItemGift, w => { w.Write(GiftItem); w.Write(id); w.Write(count); w.Write(0); w.Write(name); },
+                              () => s_failed.Enqueue(() => { AddItem(id, count); Toast($"{name} x{count} couldn't be sent, kept it"); }));
+                    if (id >= FirstKeyItemId) NotePartnerKey(id, count);
+                }
+                API.LogInfo($"[CoopNet] trade box: sending {name}");
+                d.setBlank();
+                sent++;
+            } catch (Exception e) { API.LogInfo("[CoopNet] trade box item failed: " + e.Message); }
+        }
+        Toast(sent > 0 ? $"Trade box closed: sent {sent} item{(sent == 1 ? "" : "s")} to P2" : "Trade box closed, nothing sent");
+        foreach (var el in s_tradeBoxItems) { try { el.ReleaseIfGlobalized(); } catch { } }
+        s_tradeBoxItems.Clear();
+        try { s_tradeBoxList?.ReleaseIfGlobalized(); } catch { }
+        s_tradeBoxList = null;
     }
 
     // ---------------- downed and revive ----------------
@@ -2144,6 +2320,8 @@ public class CoopNet {
     static void DrawDownedUI() {
         if (!ImGui.TreeNode("Downed and revive")) return;
         ImGui.Checkbox("Go down instead of dying while P2 is connected", ref s_downedEnabled);
+        ImGui.Checkbox("Saves: only the host saves (guest autosaves with them)", ref s_hostOnlySaves);
+        ImGui.Checkbox("After a load, the guest joins the host if far away", ref s_joinHostAfterLoad);
         ImGui.SliderFloat("Bleed-out time (s)", ref s_bleedOutSec, 15f, 180f, "%.0f");
         ImGui.Text($"Me: {(s_out ? "OUT" : s_downed ? "DOWN" : "up")}   P2: {(s_partnerOut ? "OUT" : s_partnerDowned ? "DOWN" : "up")}   downs {s_downCount}, revives {s_reviveCount}   (hp hooks on: {(s_myHpAddr != 0 ? "yes" : "no")})");
         ImGui.Text("Down pose:"); ImGui.SameLine();
@@ -2169,7 +2347,7 @@ public class CoopNet {
         if (ImGui.Button("Test: get up")) s_testGetUp = true;
         ImGui.TreePop();
     }
-    static volatile bool s_testGetUp, s_replayDown, s_testOut;
+    static volatile bool s_testGetUp, s_replayDown, s_testOut, s_openTradeBoxRequested;
 
     // ---------------- menu ----------------
     static void DrawItemsUI() {
@@ -2177,6 +2355,8 @@ public class CoopNet {
         ImGui.Text("F5: ask P2 for ammo for your gun.  F6: send P2 ammo for their gun.");
         ImGui.Checkbox("Ask before taking gifts (F7 take, F8 send back)", ref s_askBeforeAccept);
         ImGui.Checkbox("Trade prompt: look at P2 up close and press E (or A on a pad)", ref s_tradeEnabled);
+        if (ImGui.Button("Open the trade box (item box screen, experimental)")) s_openTradeBoxRequested = true;
+        if (s_tradeBoxStatus.Length > 0) ImGui.TextWrapped("Trade box: " + s_tradeBoxStatus);
         if (s_giftOffers.Count > 0) {
             ImGui.Text(GiftOfferLine());
             if (ImGui.Button("Take##gift")) s_giftAnswer = 1; // answered on the game thread
@@ -3553,6 +3733,9 @@ public class CoopNet {
         ScanWorldItems(now);
         UpdateEnemies(now);
         UpdateCutscenes(now);
+        UpdateSaves(now);
+        if (s_openTradeBoxRequested) { s_openTradeBoxRequested = false; OpenTradeBox(); }
+        UpdateTradeBox(now);
         if (s_testGetUp) { s_testGetUp = false; if (s_out) LeaveOut(true); else GetUp("test button", true); }
         if (s_testOut) { s_testOut = false; if (!s_out) { if (s_downed) { s_downed = false; UndoDownPose(); } GoOut("Test"); } }
         UpdateDowned(now);

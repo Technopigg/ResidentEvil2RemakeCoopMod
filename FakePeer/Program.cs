@@ -36,9 +36,9 @@ using System.Security.Cryptography;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 16; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 17; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
     static int gameBullet;
@@ -258,6 +258,7 @@ static class FakePeer {
                         case 'm': fakeAmmo = 60; Console.WriteLine("FakePeer's pretend ammo refilled to 60"); break;
                         case 'd': fakeDowned = !fakeDowned; { byte st = (byte)(fakeDowned ? 1 : 0); SendEvent(p2, EvDowned, w => w.Write(st)); }
                                   Console.WriteLine(fakeDowned ? "FakePeer is down: walk up to Claire, look at her and hold E (or A) for 3 s" : "FakePeer got up on its own"); break;
+                        case 'c': SendEvent(p2, EvSave, w => w.Write((byte)0)); Console.WriteLine("Told the game FakePeer saved (as host): a guest game autosaves now"); break;
                         case 'z': fakeOut = !fakeOut; fakeDowned = false; { byte st = (byte)(fakeOut ? 3 : 0); SendEvent(p2, EvDowned, w => w.Write(st)); }
                                   Console.WriteLine(fakeOut ? "FakePeer is OUT: Claire vanishes; press F9 in game to bring her back (costs a healing item)" : "FakePeer came back on its own"); break;
                         case 'l': SendEvent(p2, EvRevive, w => { w.Write(lastSentX); w.Write(lastSentY); w.Write(lastSentZ); }); Console.WriteLine("Picked the game's player up / brought them back next to FakePeer"); break;
@@ -311,6 +312,7 @@ FakePeer debug commands (click this window, then press a key):
   Ammo       m  refill FakePeer's pretend ammo (it starts with 60 and answers F5 with up to half)
   Downed     d  FakePeer goes down (press again to get up)     l  pick the game's player back up (or bring them back when out)
              z  FakePeer is out (bled out); the game brings it back with F9
+  Saves      c  pretend FakePeer (as host) saved: a guest game autosaves too  (start FakePeer with host so the game joins as guest)
              u  halve its health using a different id (tests pairing of mid-game spawns)
   Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
              b  end it
@@ -324,6 +326,7 @@ FakePeer debug commands (click this window, then press a key):
         byte ev = r.ReadByte();
         switch (ev) {
             case EvNotice: Console.WriteLine("Game says: " + r.ReadString()); break;
+            case EvSave: Console.WriteLine(r.ReadByte() == 0 ? "The game (host) saved; a real guest would autosave now" : "The game (guest) tried to save and asks the host to save (press c)"); break;
             case EvDowned: {
                 byte st = r.ReadByte();
                 Console.WriteLine(st == 1 ? "The game's player is DOWN (press l to pick them up)" : st == 0 ? "The game's player is back up"

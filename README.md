@@ -217,3 +217,18 @@ aren't mapped.
 - Game over only when both are out of action: you're both down, or one is out and the other bleeds out or dies.
 - If the partner disconnects while you're out, you're put back in the game where they were.
 - FakePeer: `z` FakePeer is out (bring it back with F9), `l` brings the game's player back.
+
+## Step 12: saves, loads and the trade box (protocol v17)
+
+- **Host-only saves**: the guest's typewriter is refused (the game shows its own message) and the host is asked
+  to save. When the host saves, the guest's game autosaves at the same moment (autosave slot), so both PCs have
+  a save from the same point. P2's body is removed around every save as before. Menu toggle.
+- **After a load or respawn** (new player object): the guest is teleported to the host if more than 20 m away,
+  and P2's body, which goes away with the old scene, is noticed and respawned. Menu toggle.
+- **Trade box (experimental)**: the trade panel's third row (or the Items menu button) opens the game's own item
+  box screen with an empty 8-slot box. Whatever you move into it is sent to P2 when you close it. It calls
+  `GUIMaster.openInventoryItemBoxMode` with our own list; every step is logged, and opening a real item box logs
+  the list type the game uses, so the trade box can copy it.
+- FakePeer: `c` pretends FakePeer (as host) saved; start FakePeer with `host` so the game joins as the guest.
+- The debug shell drop stays hidden: the game's item spots can't create working pickups at a new place
+  (they float and can't be picked up). "Simulate partner-marked shell pickup" covers that test instead.
