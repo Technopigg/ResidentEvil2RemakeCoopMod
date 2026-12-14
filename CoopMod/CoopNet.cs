@@ -1657,12 +1657,24 @@ public class CoopNet {
     static bool s_tradeBoxOpen;
     static long s_tradeBoxOpenedAt;
     static string s_boxListType, s_tradeBoxStatus = "";
+    static bool s_tradeBoxOpening;
+    static string s_tradeBoxFailed;
+    static IntPtr s_tradeBoxRef; // unmanaged slot holding the list address, passed as the ref argument
 
     [MethodHook(typeof(app.ropeway.gui.GUIMaster), nameof(app.ropeway.gui.GUIMaster.openInventoryItemBoxMode), MethodHookType.Pre, false)]
     static PreHookResult OnItemBoxOpen(Span<ulong> args) {
         try {
             if (s_unloaded || args.Length < 3 || args[2] == 0) return PreHookResult.Continue;
             ulong listAddr = (ulong)System.Runtime.InteropServices.Marshal.ReadInt64((IntPtr)(long)args[2]); // ref: pointer to the variable
+            if (s_tradeBoxOpening) {
+                // our own open: only let it through if the game got exactly our list, otherwise skip so a bad argument never reaches the game
+                ulong mine = s_tradeBoxList != null ? s_tradeBoxList.GetAddress() : 0;
+                if (listAddr != mine || !ManagedObject.IsManagedObject(listAddr)) {
+                    s_tradeBoxFailed = $"the game got {listAddr:X} instead of our list {mine:X}";
+                    API.LogInfo("[CoopNet] trade box: blocked the open, " + s_tradeBoxFailed);
+                    return PreHookResult.Skip;
+                }
+            }
             if (!ManagedObject.IsManagedObject(listAddr)) { API.LogInfo($"[CoopNet] item box opened, list arg not an object ({listAddr:X})"); return PreHookResult.Continue; }
             var list = ManagedObject.ToManagedObject(listAddr);
             var td = list.GetTypeDefinition();
@@ -1693,37 +1705,54 @@ public class CoopNet {
                 el.As<app.ropeway.gamemastering.InventoryManager.StockItem>().setBlank();
                 s_tradeBoxItems.Add(el);
             }
-            var list = NewObject(listTd, out string listHow);
-            if (list != null) {
-                steps.Add("list made by " + listHow);
-                foreach (var el in s_tradeBoxItems) list.Call("Add", new object[] { el });
-            } else if (s_realBoxList != null) {
-                // copy the real box's list object, then give the copy its own storage
-                list = (s_realBoxList.Call("MemberwiseClone", new object[0]) as IObject as ManagedObject)?.Globalize();
-                if (list == null) throw new Exception("couldn't copy the real box list");
-                var arr = elTd.CreateManagedArray((uint)TradeBoxSlots).Globalize();
-                for (int i = 0; i < TradeBoxSlots; i++) arr.Call("SetValue", new object[] { s_tradeBoxItems[i], i });
-                listTd.FindField("_items")?.SetDataBoxed(list.GetAddress(), arr, false);
-                listTd.FindField("_size")?.SetDataBoxed(list.GetAddress(), TradeBoxSlots, false);
-                steps.Add("list copied from the real item box");
-            } else {
-                list = elTd.CreateManagedArray((uint)TradeBoxSlots)?.Globalize();
-                if (list == null) throw new Exception("no way to make a list (open a real item box once, then try again)");
-                for (int i = 0; i < TradeBoxSlots; i++) list.Call("SetValue", new object[] { s_tradeBoxItems[i], i });
-                steps.Add("using a plain array");
+            ManagedObject list = null;
+            if (s_realBoxList != null) {
+                try {
+                    // copy the real box's list object, then give the copy its own storage
+                    list = (s_realBoxList.Call("MemberwiseClone", new object[0]) as IObject as ManagedObject)?.Globalize();
+                    if (list != null) {
+                        var arr = elTd.CreateManagedArray((uint)TradeBoxSlots).Globalize();
+                        for (int i = 0; i < TradeBoxSlots; i++) arr.Call("SetValue", new object[] { s_tradeBoxItems[i], i });
+                        var ltd = list.GetTypeDefinition();
+                        var fi = ltd.FindField("_items"); var fs = ltd.FindField("_size");
+                        if (fi == null || fs == null) throw new Exception("list has no _items/_size");
+                        fi.SetDataBoxed(list.GetAddress(), arr, false);
+                        fs.SetDataBoxed(list.GetAddress(), TradeBoxSlots, false);
+                        steps.Add("list copied from the real item box");
+                    }
+                } catch (Exception e) { steps.Add("copy failed: " + e.Message); list = null; }
             }
+            if (list == null) {
+                list = NewObject(listTd, out string listHow, allowActivator: false); // Activator threw inside the game last time
+                if (list != null) {
+                    steps.Add("list made by " + listHow);
+                    foreach (var el in s_tradeBoxItems) list.Call("Add", new object[] { el });
+                }
+            }
+            if (list == null) {
+                throw new Exception("no list yet (open a real item box once first)");
+            }
+            if (!(list.GetTypeDefinition()?.FullName ?? "").Contains("List")) throw new Exception("made object is not a List: " + list.GetTypeDefinition()?.FullName);
             object n = list.Call("get_Count", new object[0]);
             steps.Add($"{n} blank slots");
             s_tradeBoxList = list;
             var gm = API.GetManagedSingletonT<app.ropeway.gui.GUIMaster>();
             s_tradeBoxOpen = true; s_tradeBoxOpenedAt = s_clock.ElapsedMilliseconds;
-            (gm as IObject).Call("openInventoryItemBoxMode", new object[] { list });
+            var open = TDB.Get().FindType("app.ropeway.gui.GUIMaster")?.FindMethod("openInventoryItemBoxMode");
+            if (open == null) throw new Exception("openInventoryItemBoxMode not found");
+            if (s_tradeBoxRef == IntPtr.Zero) s_tradeBoxRef = System.Runtime.InteropServices.Marshal.AllocHGlobal(16); // kept for the whole session
+            System.Runtime.InteropServices.Marshal.WriteInt64(s_tradeBoxRef, (long)list.GetAddress());
+            s_tradeBoxFailed = null; s_tradeBoxOpening = true;
+            try { open.Invoke(gm as IObject, new object[] { (ulong)(long)s_tradeBoxRef }); }
+            finally { s_tradeBoxOpening = false; }
+            if (s_tradeBoxFailed != null) throw new Exception("open blocked: " + s_tradeBoxFailed);
             steps.Add("opened");
             Toast("Trade box: move items into the box to give them to P2, then close it");
         } catch (Exception e) {
             steps.Add("failed: " + e.Message);
             s_tradeBoxOpen = false;
-            Toast("Trade box couldn't open (see log); use the trade list instead");
+            Toast(e.Message.StartsWith("no list yet") ? "Trade box: open any real item box once, then try again"
+                                                       : "Trade box couldn't open (see log); use the trade list instead");
         }
         s_tradeBoxStatus = string.Join(", ", steps);
         API.LogInfo("[CoopNet] trade box: " + s_tradeBoxStatus);
@@ -1733,7 +1762,7 @@ public class CoopNet {
 
     // Make a game object of this type with its constructor run: CreateInstance first, else the
     // game's own System.Activator.CreateInstance(Type).
-    static ManagedObject NewObject(TypeDefinition td, out string how) {
+    static ManagedObject NewObject(TypeDefinition td, out string how, bool allowActivator = true) {
         how = "?";
         try {
             var o = td.CreateInstance(0);
@@ -1743,6 +1772,7 @@ public class CoopNet {
                 how = "CreateInstance"; return o;
             }
         } catch (Exception e) { API.LogInfo($"[CoopNet] CreateInstance {td.FullName}: {e.Message}"); }
+        if (!allowActivator) return null;
         try {
             var act = TDB.Get().FindType("System.Activator");
             foreach (var m in act.GetMethods()) {
