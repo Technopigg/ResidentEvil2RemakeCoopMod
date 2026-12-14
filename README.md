@@ -148,7 +148,7 @@ pickup in front of you (re-uses an empty item spot from the area), drop a box of
 P2 picked up an item (for the key item disconnect test). No teleport yet: the game's room coordinates
 aren't mapped.
 
-## Step 9: enemy sync (protocol v12)
+## Step 9: enemy sync (protocol v13)
 
 - Enemies are matched by `EnemyController.ContextGUID` (from the level data, the same on both PCs).
 - Health, lowest wins: each side sends the HP it sees; a lower HP from the partner is applied as damage,
@@ -159,11 +159,15 @@ aren't mapped.
   frame a zombie sees you it re-adds hate for you. For an enemy the partner owns (nearer them), a pre-hook on
   `EnemySensor.checkSightSensor` replaces its sight check with one for the partner's body (game's own
   `isThroughSight` + `EnemyHateController.attention`). Hearing and touch stay normal. Toggle in the menu.
+- Attacks: an enemy the partner owns runs on the partner's PC. In your game its AI is paused
+  (`ThinkEnable = false`) and it copies the owner's motion layer 0 (bank, motion, frame) and position,
+  so grabs, bites, staggers and deaths look the same on both screens. Its AI resumes 1.5 s after the
+  partner stops owning it, on disconnect, and on script unload. Toggle in the menu.
 - Mid-game spawns: enemies that spawn from triggers can get different ids on each PC. Each enemy carries its
   `KindID`, and an unknown id is paired with your nearest unclaimed enemy of the same kind within 4 m.
 - Kills from the partner: a copy of a real bullet hit (captured from your own shots) with `IsKill` and lethal damage, fired through the enemy's `HitController.callbackDamageHit` so every hit listener runs. `dead()` throws inside the game, and HP 0 alone leaves zombies idle.
 - FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m, `t` claims it like a
-  nearer partner (press again to let go), `u` halves its health under a different id (pairing test).
+  nearer partner (press again to let go), `y` makes the claimed one copy another zombie's animation, `u` halves its health under a different id (pairing test).
 
 ## Step 10: cutscenes, boss fights and teleport (protocol v11)
 

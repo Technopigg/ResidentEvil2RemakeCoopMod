@@ -36,7 +36,7 @@ using System.Security.Cryptography;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 12; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 13; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
     const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9;
     static uint nextEventId = 1;
@@ -59,11 +59,11 @@ static class FakePeer {
     static float rx, ry, rz;
     static float lastSentX, lastSentY, lastSentZ;
     static readonly object enemyLock = new();
-    static List<(Guid id, float x, float y, float z, float yaw, int hp, int kind)> gameEnemies = new();
+    static List<(Guid id, float x, float y, float z, float yaw, int hp, int kind, uint bank, uint motion, float frame, float speed)> gameEnemies = new();
 
     // Pretend our copy of the enemy nearest the game's player changed: hp < 0 keeps the game's hp.
     static void SendEnemyChange(IPEndPoint to, string what, Func<int, int> hpChange, float moveBy, bool owned = false, bool newId = false) {
-        (Guid id, float x, float y, float z, float yaw, int hp, int kind) best = default; float bestD = float.MaxValue;
+        (Guid id, float x, float y, float z, float yaw, int hp, int kind, uint bank, uint motion, float frame, float speed) best = default; float bestD = float.MaxValue;
         lock (enemyLock) foreach (var e in gameEnemies) {
             float d = (e.x - rx) * (e.x - rx) + (e.z - rz) * (e.z - rz);
             if (e.hp > 0 && d < bestD) { bestD = d; best = e; }
@@ -73,13 +73,28 @@ static class FakePeer {
         float x = best.x + moveBy, z = best.z;
         // newId: pretend our game gave this enemy a different id (spawned mid-game), so the game must pair it by kind and position
         var id = newId ? new Guid(MD5.HashData(best.id.ToByteArray())) : best.id;
-        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(id.ToByteArray()); w.Write(owned || moveBy != 0); w.Write(x); w.Write(best.y); w.Write(z); w.Write(best.yaw); w.Write(hp); w.Write(best.kind); });
+        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(id.ToByteArray()); w.Write(owned || moveBy != 0); w.Write(x); w.Write(best.y); w.Write(z); w.Write(best.yaw); w.Write(hp); w.Write(best.kind); w.Write(best.bank); w.Write(best.motion); w.Write(best.frame); w.Write(best.speed); });
         Console.WriteLine($"{what}: enemy {best.id.ToString().Substring(0, 8)} {MathF.Sqrt(bestD):F1} m from you, hp {best.hp} -> {hp}{(moveBy != 0 ? $", moved {moveBy} m" : "")}");
     }
     // t: keep telling the game we own this enemy (as a real partner does 5x a second while nearer it)
-    static Guid chaseId; static int chaseTick;
+    static Guid chaseId, mimicId; static int chaseTick;
+    // y: the claimed enemy copies the animation of another enemy, standing in for "what P2's copy is doing"
+    static void ToggleMimic() {
+        if (mimicId != Guid.Empty) { mimicId = Guid.Empty; Console.WriteLine("Claimed enemy plays its own animation again"); return; }
+        if (chaseId == Guid.Empty) { Console.WriteLine("Press t first to claim an enemy"); return; }
+        float bestD = float.MaxValue; (float x, float z) c0 = default;
+        lock (enemyLock) {
+            foreach (var c in gameEnemies) if (c.id == chaseId) c0 = (c.x, c.z);
+            foreach (var c in gameEnemies) {
+                if (c.id == chaseId) continue;
+                float d = (c.x - c0.x) * (c.x - c0.x) + (c.z - c0.z) * (c.z - c0.z);
+                if (d < bestD) { bestD = d; mimicId = c.id; }
+            }
+        }
+        Console.WriteLine(mimicId == Guid.Empty ? "No second enemy nearby to copy" : $"Claimed enemy now copies enemy {mimicId.ToString().Substring(0, 8)}'s animation ({MathF.Sqrt(bestD):F1} m from it)");
+    }
     static void ToggleChase() {
-        if (chaseId != Guid.Empty) { chaseId = Guid.Empty; Console.WriteLine("Let go of the enemy; it's the game's again"); return; }
+        if (chaseId != Guid.Empty) { chaseId = Guid.Empty; mimicId = Guid.Empty; Console.WriteLine("Let go of the enemy; it's the game's again"); return; }
         float bestD = float.MaxValue;
         lock (enemyLock) foreach (var e in gameEnemies) {
             float d = (e.x - rx) * (e.x - rx) + (e.z - rz) * (e.z - rz);
@@ -89,10 +104,13 @@ static class FakePeer {
     }
     static void SendChaseClaim(IPEndPoint to) {
         if (chaseId == Guid.Empty || ++chaseTick % 4 != 0) return;
-        (Guid id, float x, float y, float z, float yaw, int hp, int kind) e = default; bool found = false;
+        (Guid id, float x, float y, float z, float yaw, int hp, int kind, uint bank, uint motion, float frame, float speed) e = default; bool found = false;
         lock (enemyLock) foreach (var c in gameEnemies) if (c.id == chaseId) { e = c; found = true; }
         if (!found || e.hp <= 0) return;
-        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(e.id.ToByteArray()); w.Write(true); w.Write(e.x); w.Write(e.y); w.Write(e.z); w.Write(e.yaw); w.Write(e.hp); w.Write(e.kind); });
+        uint bank = e.bank, motion = e.motion; float frame = e.frame, speed = e.speed;
+        if (mimicId != Guid.Empty) lock (enemyLock) foreach (var c in gameEnemies) if (c.id == mimicId) { bank = c.bank; motion = c.motion; frame = c.frame; speed = c.speed; }
+        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(e.id.ToByteArray()); w.Write(true); w.Write(e.x); w.Write(e.y); w.Write(e.z); w.Write(e.yaw); w.Write(e.hp); w.Write(e.kind);
+            w.Write(bank); w.Write(motion); w.Write(frame); w.Write(speed); });
     }
     static bool rHas;
     static uint rSeq;
@@ -227,6 +245,7 @@ static class FakePeer {
                         case 'j': SendEnemyChange(p2, "Shot", hp => hp / 2, 0); break;
                         case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
                         case 't': ToggleChase(); break;
+                        case 'y': ToggleMimic(); break;
                         case 'u': SendEnemyChange(p2, "Halved under a different id", hp => hp / 2, 0, newId: true); break;
                         case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
@@ -273,6 +292,7 @@ FakePeer debug commands (click this window, then press a key):
   Enemies    k  kill the enemy nearest you      j  halve its health
              n  move it 3 m (as if P2 owned it and it walked)
              t  claim the enemy nearest you, like a real P2 who is nearer it (press again to let go)
+             y  the claimed enemy copies another zombie's animation (tests grab/attack sync)
              u  halve its health using a different id (tests pairing of mid-game spawns)
   Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
              b  end it
@@ -401,11 +421,12 @@ FakePeer debug commands (click this window, then press a key):
                     case MsgAck: r.ReadUInt32(); break;
                     case MsgEnemies: {
                         int n = r.ReadByte();
-                        var list = new List<(Guid id, float x, float y, float z, float yaw, int hp, int kind)>();
+                        var list = new List<(Guid id, float x, float y, float z, float yaw, int hp, int kind, uint bank, uint motion, float frame, float speed)>();
                         for (int i = 0; i < n; i++) {
                             var id = new Guid(r.ReadBytes(16)); r.ReadBoolean();
                             float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle(), yaw = r.ReadSingle(); int hp = r.ReadInt32(); int kind = r.ReadInt32();
-                            list.Add((id, x, y, z, yaw, hp, kind));
+                            uint bank = r.ReadUInt32(), motion = r.ReadUInt32(); float frame = r.ReadSingle(), speed = r.ReadSingle();
+                            list.Add((id, x, y, z, yaw, hp, kind, bank, motion, frame, speed));
                         }
                         lock (enemyLock) gameEnemies = list;
                         break;

@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 12; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind
+    const int ProtocolVersion = 13; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -86,6 +86,7 @@ public class CoopNet {
         Stop();
         s_unloaded = true; // the flag hook may outlive a script reload; it checks this and does nothing
         DespawnGhost(); // a script reload would otherwise orphan the body
+        foreach (var le in s_enemies.Values) if (le.Puppet) ReleasePuppet(le); // never leave zombies with their AI paused
         API.LogInfo("[CoopNet] unloaded");
     }
 
@@ -2232,14 +2233,16 @@ public class CoopNet {
     //   it is; the other side snaps it there when it drifts more than 1.5 m.
     // Known gap: each game's zombies still pick their targets from that game's own player.
     static bool s_syncEnemies = true;
-    struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp, Kind; }
-    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; public ulong SensorAddr; }
+    struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp, Kind; public LayerState Anim; }
+    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; public ulong SensorAddr; public bool Puppet; }
     static readonly Dictionary<Guid, LocalEnemy> s_enemies = new();
     static readonly object s_enemyInLock = new();
     static List<EnemyNet> s_enemyIn;
     static long s_lastEnemyScan, s_lastEnemySend;
     static int s_enemyDamageApplied, s_enemySnaps, s_enemyMatched, s_enemyPacketsIn;
     static _System.Type s_enemyType, s_hateType, s_sensorType;
+    static bool s_puppetEnemies = true;
+    static int s_puppetMotions, s_puppetCount;
     static readonly Dictionary<ulong, LocalEnemy> s_bySensor = new();
     static readonly object s_sensorLock = new();
     static int s_ghostSightings;
@@ -2294,7 +2297,10 @@ public class CoopNet {
     }
 
     static void UpdateEnemies(long now) {
-        if (!s_syncEnemies || s_role == Role.None) { s_enemies.Clear(); return; }
+        if (!s_syncEnemies || s_role == Role.None) {
+            foreach (var le in s_enemies.Values) if (le.Puppet) ReleasePuppet(le);
+            s_enemies.Clear(); return;
+        }
         try {
             if (now - s_lastEnemyScan > 1000) { s_lastEnemyScan = now; ScanEnemies(); }
             List<EnemyNet> incoming;
@@ -2302,8 +2308,9 @@ public class CoopNet {
             if (incoming != null) ApplyEnemies(incoming);
             if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
             CheckStuckKills(now);
+            foreach (var le in s_enemies.Values) if (le.Puppet && now >= le.PartnerOwnsUntil) ReleasePuppet(le);
             UpdateTargets(now);
-            s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}, sightings of P2's body: {s_ghostSightings}";
+            s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}, sightings of P2's body: {s_ghostSightings}, run by P2's game: {s_puppetCount} (motions copied {s_puppetMotions})";
         } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
     }
 
@@ -2316,7 +2323,12 @@ public class CoopNet {
                 if (dx * dx + dz * dz > 40f * 40f) continue; // only what's around me
                 var q = kv.Value.Go.Transform.Rotation;
                 int hp = kv.Value.Hp?.CurrentHitPoint ?? 0;
-                list.Add(new EnemyNet { Id = kv.Key, Owned = IOwn(p.x, p.z), X = p.x, Y = p.y, Z = p.z, Yaw = YawFromQuat(q.x, q.y, q.z, q.w), Hp = hp, Kind = kv.Value.Kind });
+                var anim = new LayerState();
+                try {
+                    var layer = GetMotion(kv.Value.Go)?.getLayer(0);
+                    if (layer != null) anim = new LayerState { Bank = layer.MotionBankID, Motion = layer.MotionID, Frame = layer.Frame, Speed = layer.Speed };
+                } catch { }
+                list.Add(new EnemyNet { Id = kv.Key, Owned = IOwn(p.x, p.z), X = p.x, Y = p.y, Z = p.z, Yaw = YawFromQuat(q.x, q.y, q.z, q.w), Hp = hp, Kind = kv.Value.Kind, Anim = anim });
                 if (list.Count >= 32) break;
             } catch { }
         }
@@ -2325,7 +2337,7 @@ public class CoopNet {
         if (peer == null) return;
         Send(peer, w => {
             w.Write(MsgEnemies); w.Write((byte)list.Count);
-            foreach (var e in list) { w.Write(e.Id.ToByteArray()); w.Write(e.Owned); w.Write(e.X); w.Write(e.Y); w.Write(e.Z); w.Write(e.Yaw); w.Write(e.Hp); w.Write(e.Kind); }
+            foreach (var e in list) { w.Write(e.Id.ToByteArray()); w.Write(e.Owned); w.Write(e.X); w.Write(e.Y); w.Write(e.Z); w.Write(e.Yaw); w.Write(e.Hp); w.Write(e.Kind); w.Write(e.Anim.Bank); w.Write(e.Anim.Motion); w.Write(e.Anim.Frame); w.Write(e.Anim.Speed); }
         });
     }
 
@@ -2333,7 +2345,8 @@ public class CoopNet {
         int n = r.ReadByte();
         var list = new List<EnemyNet>(n);
         for (int i = 0; i < n; i++)
-            list.Add(new EnemyNet { Id = new Guid(r.ReadBytes(16)), Owned = r.ReadBoolean(), X = r.ReadSingle(), Y = r.ReadSingle(), Z = r.ReadSingle(), Yaw = r.ReadSingle(), Hp = r.ReadInt32(), Kind = r.ReadInt32() });
+            list.Add(new EnemyNet { Id = new Guid(r.ReadBytes(16)), Owned = r.ReadBoolean(), X = r.ReadSingle(), Y = r.ReadSingle(), Z = r.ReadSingle(), Yaw = r.ReadSingle(), Hp = r.ReadInt32(), Kind = r.ReadInt32(),
+                Anim = new LayerState { Bank = r.ReadUInt32(), Motion = r.ReadUInt32(), Frame = r.ReadSingle(), Speed = r.ReadSingle() } });
         lock (s_enemyInLock) s_enemyIn = list; // only the newest packet matters
         s_enemyPacketsIn++;
     }
@@ -2380,12 +2393,29 @@ public class CoopNet {
                 // one I own hunts me. Hate list supports several targets; find/lose switch between them.
                 // (applied every frame in UpdateTargets; a packet only says who owns it, for the next 10 s)
                 le.PartnerOwnsUntil = e.Owned ? s_clock.ElapsedMilliseconds + 1500 : 0; // partner resends 5x a second
-                // position: follow the owner
-                if (e.Owned && hp != null && hp.IsLive) {
+                // puppet: an enemy P2 owns is driven by P2's game. Its AI is paused here and it plays
+                // whatever P2's copy plays (grabs, bites, stagger, death), so both screens match.
+                bool puppet = e.Owned && s_puppetEnemies && (e.Anim.Bank != 0 || e.Anim.Motion != 0);
+                if (puppet) {
+                    if (!le.Puppet) { try { le.Ctrl.ThinkEnable = false; } catch { } le.Puppet = true; s_puppetCount++; }
+                    try {
+                        var m = GetMotion(le.Go);
+                        var layer = m?.getLayer(0);
+                        if (layer != null) {
+                            if (layer.MotionBankID != e.Anim.Bank || layer.MotionID != e.Anim.Motion) {
+                                if (m.findMotionBank(e.Anim.Bank) != null) { layer.changeMotion(e.Anim.Bank, e.Anim.Motion, e.Anim.Frame); s_puppetMotions++; }
+                            } else if (MathF.Abs(layer.Frame - e.Anim.Frame) > 6f) layer.Frame = e.Anim.Frame;
+                            layer.Speed = e.Anim.Speed;
+                        }
+                    } catch { }
+                } else if (le.Puppet && !e.Owned) ReleasePuppet(le);
+                // position: follow the owner (a puppet follows closely; otherwise only fix big drift)
+                if (e.Owned && hp != null && (hp.IsLive || puppet)) {
                     var t = le.Go.Transform;
                     var p = t.Position;
                     float dx = e.X - p.x, dy = e.Y - p.y, dz = e.Z - p.z;
-                    if (dx * dx + dy * dy + dz * dz > 1.5f * 1.5f) {
+                    float limit = puppet ? 0.25f : 1.5f;
+                    if (dx * dx + dy * dy + dz * dz > limit * limit) {
                         t.Position = Vec(e.X, e.Y, e.Z);
                         var rot = t.Rotation; float h = e.Yaw * 0.5f;
                         rot.x = 0f; rot.y = MathF.Sin(h); rot.z = 0f; rot.w = MathF.Cos(h);
@@ -2533,6 +2563,11 @@ public class CoopNet {
         } catch { return PreHookResult.Continue; }
     }
 
+    static void ReleasePuppet(LocalEnemy le) {
+        try { le.Ctrl.ThinkEnable = true; } catch { }
+        le.Puppet = false;
+    }
+
     static void CheckStuckKills(long now) {
         if (s_killCheck.Count == 0) return;
         foreach (var kv in new Dictionary<Guid, long>(s_killCheck)) {
@@ -2547,6 +2582,7 @@ public class CoopNet {
         if (!ImGui.TreeNode("Enemies (step 9)")) return;
         ImGui.Checkbox("Sync enemies (same zombies, health and positions on both PCs)", ref s_syncEnemies);
         ImGui.Checkbox("Zombies nearer P2 go after P2's body (not you)", ref s_enemiesTargetGhost);
+        ImGui.Checkbox("Zombies nearer P2 copy P2's game exactly (grabs, bites, falls)", ref s_puppetEnemies);
         ImGui.Checkbox("Fallback: make zombies P2 kills disappear after 4 s (use if they don't fall over)", ref s_hideStuckKills);
         ImGui.TextWrapped(s_enemyStatus);
         ImGui.Text($"Enemy packets from P2: {s_enemyPacketsIn}");

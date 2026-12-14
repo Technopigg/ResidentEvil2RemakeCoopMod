@@ -15,8 +15,9 @@ Your friend doesn't need Rider. On each PC:
    (`CoopHello.cs` is optional.) REFramework compiles it when the game starts.
 5. Start the game and press **Insert**. You should see a **Co-op Net** section.
 
-Both PCs must run the same version of `CoopNet.cs`. The menu shows the protocol version (currently
-v11), and a mismatch is reported as "Version mismatch" when you connect.
+Both PCs must run the same version of `CoopNet.cs`: take it from the same commit of `main` (the host
+can just send the file). The menu shows the protocol version (currently v13), and a mismatch is
+reported as "Version mismatch" when you connect. FakePeer must match too, if you use it.
 
 ## 2. Connect the two PCs (pick one)
 
@@ -55,6 +56,17 @@ New-NetFirewallRule -DisplayName "RE2 Co-op" -Direction Inbound -Protocol UDP -L
    as the partner character automatically.
 4. Both: Status should say connected, with a ping in ms. The host presses **Spawn partner body**
    (Body test) to see the guest; the guest does the same to see the host.
+
+## 5. First session: what to try together
+
+1. Walk around each other: the partner body should walk, run and aim like the real player.
+2. Give an item and some ammo (stand within 3 m), and try a key item hand-over.
+3. Each pick up something: it should vanish on the other screen too.
+4. Zombies: let one go for the guest. On the host's screen it should walk to the guest's body, and a
+   grab or bite should play out the same on both screens. Shoot a zombie together and kill it.
+5. Trip a trigger as the guest (a door or a new area): the event should happen for the host too.
+6. Host starts a cutscene: the guest gets the F7 (join) / F8 (stay) prompt.
+7. Afterwards, both send `Content\re2_framework_log.txt` so anything odd can be traced.
 
 ## Quick troubleshooting
 
