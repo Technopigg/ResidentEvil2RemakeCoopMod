@@ -971,6 +971,7 @@ public class CoopNet {
     // ---------------- toasts ----------------
     static readonly List<(string text, long until)> s_toasts = new();
     static readonly object s_toastLock = new();
+    static bool s_showToasts = true; // messages still go to the log when this is off
     static void Toast(string text) {
         lock (s_toastLock) { s_toasts.Add((text, s_clock.ElapsedMilliseconds + 5000)); if (s_toasts.Count > 6) s_toasts.RemoveAt(0); }
         API.LogInfo("[CoopNet] " + text);
@@ -981,18 +982,20 @@ public class CoopNet {
         List<string> lines = new();
         long now = s_clock.ElapsedMilliseconds;
         lock (s_toastLock) { s_toasts.RemoveAll(t => t.until < now); foreach (var t in s_toasts) lines.Add(t.text); }
-        if (lines.Count == 0) return;
-        var dl = ImGui.GetForegroundDrawList();
+        if (lines.Count == 0 || !s_showToasts) return;
+        // Only calls already proven safe by the P2 marker: the first toast build used
+        // GetForegroundDrawList + CalcTextSize and crashed the game the moment it drew.
+        var dl = ImGui.GetBackgroundDrawList();
         var size = ImGui.GetIO().DisplaySize;
         float y = size.Y * 0.12f;
         uint bg = ImGui.GetColorU32(new System.Numerics.Vector4(0f, 0f, 0f, 0.6f));
         uint fg = ImGui.GetColorU32(new System.Numerics.Vector4(0.6f, 1f, 1f, 1f));
         foreach (var line in lines) {
-            var ts = ImGui.CalcTextSize(line);
-            float x = (size.X - ts.X) * 0.5f;
-            dl.AddRectFilled(new System.Numerics.Vector2(x - 8, y - 4), new System.Numerics.Vector2(x + ts.X + 8, y + ts.Y + 4), bg, 4f);
+            float w = line.Length * 7.5f, h = 16f; // rough size for the default font
+            float x = (size.X - w) * 0.5f;
+            dl.AddRectFilled(new System.Numerics.Vector2(x - 8, y - 4), new System.Numerics.Vector2(x + w + 8, y + h + 4), bg);
             dl.AddText(new System.Numerics.Vector2(x, y), fg, line);
-            y += ts.Y + 12;
+            y += h + 12;
         }
     }
 
@@ -1270,6 +1273,7 @@ public class CoopNet {
         if (!ImGui.TreeNode("Items and ammo (step 5)")) return;
         ImGui.Text("F5: ask P2 for ammo for your gun.  F6: send P2 ammo for their gun.");
         ImGui.Checkbox("Answer ammo requests automatically (up to half your stock)", ref s_autoShareAmmo);
+        ImGui.Checkbox("Show on-screen messages (turn off if the game crashes when one appears)", ref s_showToasts);
         int mode = (int)s_weaponReward;
         ImGui.Text("When P2 finds a gun, I get:");
         if (ImGui.RadioButton("my character's counterpart gun (Leon/Claire pairs)", mode == 3)) s_weaponReward = WeaponRewardMode.Counterpart;
