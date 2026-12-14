@@ -2052,6 +2052,7 @@ public class CoopNet {
                 case 2: s_testStatus = PutInItemBox(s_testItemId, s_testCount) ? $"Put {DescribeItem(s_testItemId, 0)} x{s_testCount} in the item box" : "Item box add failed (see log)"; break;
                 case 3: s_testStatus = SpawnPickup(s_testItemId, s_testCount); break;
                 case 4: { int shells = BulletItemForWeapon(11); s_testStatus = shells == 0 ? "Couldn't find the shotgun shell item" : SpawnPickup(shells, 5); break; }
+                case 6: ScanItemNames(); break;
                 case 5: NotePartnerKey(s_testItemId, 1); s_testStatus = $"P2 now 'holds' {DescribeItem(s_testItemId, 0)} (for the disconnect test)"; break;
             }
         } catch (Exception e) { s_testStatus = "Test action failed: " + e.Message; }
@@ -2094,10 +2095,44 @@ public class CoopNet {
         return empty.hasChild() ? $"Created {DescribeItem(item, 0)} x{count} in front of you" : $"No {DescribeItem(item, 0)} pickup nearby to bring, and the game wouldn't create one (see log)";
     }
 
+    // Real item names, read from the game: write each id into an empty item box slot, ask for its
+    // name, then blank the slot again. Cut items ("#Rejected#") and empty names are skipped.
+    static readonly List<(int id, string name)> s_itemNames = new();
+    static int s_itemPick = -1;
+    static void ScanItemNames() {
+        s_itemNames.Clear();
+        var items = ItemBoxList();
+        if (items == null) { s_testStatus = "Item box not found"; return; }
+        app.ropeway.gamemastering.InventoryManager.ItemData scratch = null;
+        for (int i = 0; i < items.Count; i++) if (items[i] != null && items[i].isBlank()) { scratch = items[i]; break; }
+        if (scratch == null) { s_testStatus = "Needs one empty item box slot"; return; }
+        try {
+            for (int id = 1; id < 297; id++) {
+                string name;
+                try { scratch.setItem((app.ropeway.gamemastering.Item.ID)id, 1); name = scratch.getName(); } catch { continue; }
+                if (string.IsNullOrWhiteSpace(name) || name.Contains("Rejected") || name.StartsWith("ITEM_NAME")) continue;
+                s_itemNames.Add((id, name));
+            }
+        } finally { scratch.setBlank(); }
+        s_testStatus = $"Found {s_itemNames.Count} real items";
+    }
+
     static void DrawTestToolsUI() {
         ImGui.Checkbox("Show test tools (debug)", ref s_showTestTools);
         if (!s_showTestTools) return;
         ImGui.Indent();
+        if (ImGui.Button("Load item names")) s_testAction = 6;
+        if (s_itemNames.Count > 0) {
+            ImGui.SameLine();
+            string cur = s_itemPick >= 0 && s_itemPick < s_itemNames.Count ? $"{s_itemNames[s_itemPick].name} ({s_itemNames[s_itemPick].id})" : "pick an item";
+            if (ImGui.BeginCombo("##items", cur)) {
+                for (int i = 0; i < s_itemNames.Count; i++) {
+                    var (id, name) = s_itemNames[i];
+                    if (ImGui.Selectable($"{name}  ({id}{(id >= FirstKeyItemId ? ", key" : "")})##it{i}", i == s_itemPick)) { s_itemPick = i; s_testItemId = id; }
+                }
+                ImGui.EndCombo();
+            }
+        }
         ImGui.InputInt("Item id", ref s_testItemId);
         ImGui.SameLine(); ImGui.Text(s_testItemId > 0 ? $"= {DescribeItem(s_testItemId, 0)}{(s_testItemId >= FirstKeyItemId ? " (key item range)" : "")}" : "");
         ImGui.InputInt("Count", ref s_testCount);
