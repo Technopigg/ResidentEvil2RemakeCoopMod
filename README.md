@@ -112,7 +112,11 @@ The host plays the campaign's lead; joining ticks "I play the partner character"
 
 - While connected, every item spot in the loaded areas is tracked by its GUID (the same on both PCs).
 - When one player picks something up, the other player's copy disappears too. Key items (item ids 67
-  and up) are needed in both worlds, so the other player also gets a copy in their inventory.
+  and up) stay single: whoever picked it up holds it, and passes it over with Give when the other needs it.
+- Safety net: each side remembers which key items the partner holds. If the partner times out or
+  disconnects, World items offers "Take copies of P2's key items" so nobody is stranded.
+- Known gap: door and lock state is not synced yet, so a door one player unlocks is still locked in the
+  other's world (they need the key passed to them). Door sync is the next piece.
 - Pickups in areas the other player hasn't loaded yet are remembered and removed when that area loads.
 - Solo test: Co-op Net > World items > "Test: pretend P2 took the nearest item" runs the same code a
   real partner's pickup would. FakePeer prints a line for every pickup the game reports.

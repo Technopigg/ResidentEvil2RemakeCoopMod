@@ -1153,6 +1153,7 @@ public class CoopNet {
             SendEvent(EvItemGift, w => { w.Write(GiftItem); w.Write(id); w.Write(count); w.Write(0); w.Write(name); },
                       () => s_failed.Enqueue(() => { AddItem(id, count); Toast($"{name} x{count} couldn't be sent, kept it"); }));
             Toast($"Sent {name} x{count} to P2");
+            if (id >= FirstKeyItemId) NotePartnerKey(id, count);
         }
     }
 
@@ -1273,6 +1274,7 @@ public class CoopNet {
                     s_expectedAmmo[id] = (s_expectedAmmo.TryGetValue(id, out var e0) ? e0 : 0) + number;
                     int got = AddItem(id, number);
                     if (got > 0) Toast($"P2 gave you {name} x{got}");
+                    if (got > 0 && id >= FirstKeyItemId) NotePartnerKey(id, -got);
                     if (got < number) {
                         int back = number - got;
                         SendEvent(EvGiftRefused, w => { w.Write(kind); w.Write(id); w.Write(back); w.Write(bullet); w.Write(name); });
@@ -1721,11 +1723,30 @@ public class CoopNet {
         if (s_world.TryGetValue(key, out var w) && w.HadChild) RemoveForPartner(key, w);
         else s_takenByPartner.Add(key); // not loaded here yet: remove when it appears
         if (weapon <= 0 && item >= FirstKeyItemId) {
-            int got = AddItem(item, 1);
-            Toast(got > 0 ? $"P2 picked up {DescribeItem(item, weapon)}, you got a copy" : $"P2 picked up {DescribeItem(item, weapon)}, but your inventory is full");
+            // Key items stay single: P2 holds it, and can pass it over with Give when I need it.
+            NotePartnerKey(item, 1);
+            Toast($"P2 picked up {DescribeItem(item, weapon)}. Ask them to Give it when you need it");
         } else {
             Toast($"P2 picked up {DescribeItem(item, weapon)}; it's gone from your world too");
         }
+    }
+
+    // Key items the partner is holding (as far as I know), so I'm never stranded if they leave.
+    static readonly Dictionary<int, int> s_partnerKeys = new();
+    static void NotePartnerKey(int item, int delta) {
+        int n = (s_partnerKeys.TryGetValue(item, out var c) ? c : 0) + delta;
+        if (n <= 0) s_partnerKeys.Remove(item); else s_partnerKeys[item] = n;
+    }
+    static bool PartnerAway() => s_role == Role.None || s_status.Contains("timed out") || s_status.Contains("disconnected");
+    static volatile bool s_claimKeysRequested;
+    static void ClaimPartnerKeys() {
+        int total = 0;
+        foreach (var kv in new Dictionary<int, int>(s_partnerKeys)) {
+            int got = AddItem(kv.Key, kv.Value);
+            total += got;
+            NotePartnerKey(kv.Key, -got);
+        }
+        Toast(total > 0 ? $"Took copies of {total} key items P2 was holding" : "Nothing taken (inventory full?)");
     }
 
     // Solo test: act as if P2 picked up the item spot nearest to me.
@@ -1747,9 +1768,15 @@ public class CoopNet {
 
     static void DrawWorldUI() {
         if (!ImGui.TreeNode("World items (step 7)")) return;
-        ImGui.Checkbox("Sync pickups: what one player takes disappears for the other (key items: both get one)", ref s_syncPickups);
+        ImGui.Checkbox("Sync pickups: what one player takes disappears for the other (key items too: share them with Give)", ref s_syncPickups);
         ImGui.Text($"{s_worldStatus}.  Told P2 about {s_sentTaken} pickups, P2 told me about {s_gotTaken}.  Waiting to remove: {s_takenByPartner.Count}");
         if (ImGui.Button("Test: pretend P2 took the nearest item")) s_fakeTakeRequested = true;
+        ImGui.Text(s_partnerKeys.Count == 0 ? "P2 holds no key items." :
+            "P2 holds: " + string.Join(", ", System.Linq.Enumerable.Select(s_partnerKeys, kv => $"{DescribeItem(kv.Key, 0)} x{kv.Value}")));
+        if (s_partnerKeys.Count > 0 && PartnerAway()) {
+            ImGui.Text("P2 is gone and was holding key items. So you don't get stuck:");
+            if (ImGui.Button("Take copies of P2's key items")) s_claimKeysRequested = true;
+        }
         ImGui.TreePop();
     }
 
@@ -1773,5 +1800,6 @@ public class CoopNet {
         ScanPickups(now);
         ScanWorldItems(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
+        if (s_claimKeysRequested) { s_claimKeysRequested = false; ClaimPartnerKeys(); }
     }
 }
