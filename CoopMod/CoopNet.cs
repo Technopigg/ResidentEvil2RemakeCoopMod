@@ -1628,7 +1628,7 @@ public class CoopNet {
             dl.AddText(new System.Numerics.Vector2(p.X + 28f, p.Y - 7f), white, "Trade");
             return;
         }
-        var rows = new List<string> { "Ask P2 for ammo", "Send P2 ammo for their gun", "Open the trade box (item box screen)" };
+        var rows = new List<string> { "Ask P2 for ammo", "Send P2 ammo for their gun", "Trade box (switched off for now)" };
         lock (s_slotViewLock) foreach (var v in s_slotView)
             rows.Add(v.weapon ? $"Give {v.name}" : $"Give {v.name}  (have {v.number})");
         if (s_tradeSel >= rows.Count) s_tradeSel = rows.Count - 1;
@@ -1661,7 +1661,10 @@ public class CoopNet {
     static string s_tradeBoxFailed;
     static IntPtr s_tradeBoxRef; // unmanaged slot holding the list address, passed as the ref argument
 
-    [MethodHook(typeof(app.ropeway.gui.GUIMaster), nameof(app.ropeway.gui.GUIMaster.openInventoryItemBoxMode), MethodHookType.Pre, false)]
+    // DISABLED: with this hook installed, opening a real item box crashed the game (2026-12-14, no managed error logged).
+    // The trade box stays off until it can be rebuilt without touching the real item box path.
+    const bool TradeBoxEnabled = false;
+    // [MethodHook(typeof(app.ropeway.gui.GUIMaster), nameof(app.ropeway.gui.GUIMaster.openInventoryItemBoxMode), MethodHookType.Pre, false)]
     static PreHookResult OnItemBoxOpen(Span<ulong> args) {
         try {
             if (s_unloaded || args.Length < 3 || args[2] == 0) return PreHookResult.Continue;
@@ -1687,6 +1690,7 @@ public class CoopNet {
     }
 
     static void OpenTradeBox() {
+        if (!TradeBoxEnabled) { Toast("Trade box is switched off for now; use the trade list"); return; }
         if (s_role == Role.None) { Toast("Not connected"); return; }
         if (s_tradeBoxOpen) return;
         var steps = new List<string>();
@@ -1787,6 +1791,7 @@ public class CoopNet {
     }
 
     static void UpdateTradeBox(long now) {
+        if (!TradeBoxEnabled) return;
         if (!s_tradeBoxOpen || now - s_tradeBoxOpenedAt < 700) return;
         bool busy = true;
         try { busy = API.GetManagedSingletonT<app.ropeway.gui.GUIMaster>().isBusyItemBox(); } catch { }
@@ -1849,6 +1854,7 @@ public class CoopNet {
             args[2] = 0; // NONE: nothing gets frozen
             s_skippedOpen[t]++; s_menuPausesSkipped++;
             s_menuPauseLog = $"menu pause {t} skipped (world keeps running for P2)";
+            API.LogInfo("[CoopNet] " + s_menuPauseLog);
         } catch { }
         return PreHookResult.Continue;
     }
