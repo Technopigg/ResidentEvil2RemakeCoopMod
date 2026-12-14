@@ -184,3 +184,16 @@ aren't mapped.
 - While a cutscene plays on your screen, P2's body is hidden so it doesn't stand in the scene.
 - "Teleport to P2" in the menu works any time. Teleport uses `CharacterHandler.warp`.
 - FakePeer: `v` starts a pretend cutscene where FakePeer stands, `b` ends it.
+
+## Step 11: downed and revive (protocol v14)
+
+- While a partner is connected, a hit that would kill you leaves you on 1 HP and **downed** instead: you're
+  held in place, invincible, enemies leave you to your partner, and a bleed-out timer runs (60 s, adjustable).
+- Your partner walks up (within 2 m), looks at you and **holds E** (A on a pad) for 3 s to pick you up.
+  You get back a third of your max health.
+- If the timer runs out, or both of you are down, the hit lands for real and the game's own death plays.
+- How: pre-hooks on `HitPointController.checkDead` / `addDamage` and `SurvivorCondition.addDamageHitPoint`
+  lower a lethal hit to leave 1 HP, only for your own player.
+- Menu: Co-op Net > "Downed and revive" (on/off, bleed-out time, test buttons).
+- FakePeer: `d` FakePeer goes down (revive it in game), `l` picks the game's player up.
+- Not yet: a lying-down animation for the downed player.

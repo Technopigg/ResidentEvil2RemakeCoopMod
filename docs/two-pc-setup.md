@@ -16,7 +16,7 @@ Your friend doesn't need Rider. On each PC:
 5. Start the game and press **Insert**. You should see a **Co-op Net** section.
 
 Both PCs must run the same version of `CoopNet.cs`: take it from the same commit of `main` (the host
-can just send the file). The menu shows the protocol version (currently v13), and a mismatch is
+can just send the file). The menu shows the protocol version (currently v14), and a mismatch is
 reported as "Version mismatch" when you connect. FakePeer must match too, if you use it.
 
 ## 2. Connect the two PCs (pick one)
@@ -66,7 +66,8 @@ New-NetFirewallRule -DisplayName "RE2 Co-op" -Direction Inbound -Protocol UDP -L
    grab or bite should play out the same on both screens. Shoot a zombie together and kill it.
 5. Trip a trigger as the guest (a door or a new area): the event should happen for the host too.
 6. Host starts a cutscene: the guest gets the F7 (join) / F8 (stay) prompt.
-7. Afterwards, both send `Content\re2_framework_log.txt` so anything odd can be traced.
+7. Let one of you go down (or use "Test: go down now"), and have the other hold E on them to revive.
+8. Afterwards, both send `Content\re2_framework_log.txt` so anything odd can be traced.
 
 ## Quick troubleshooting
 
