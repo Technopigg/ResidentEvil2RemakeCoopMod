@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 10; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies
+    const int ProtocolVersion = 11; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -684,6 +684,7 @@ public class CoopNet {
         DrawWorldUI();
         DrawFlagUI();
         DrawEnemyUI();
+        DrawCutsceneUI();
         DrawTestToolsUI();
         DrawItemsUI();
         ImGui.Separator();
@@ -948,7 +949,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1040,6 +1041,7 @@ public class CoopNet {
         List<string> lines = new();
         long now = s_clock.ElapsedMilliseconds;
         lock (s_toastLock) { s_toasts.RemoveAll(t => t.until < now); foreach (var t in s_toasts) lines.Add(t.text); }
+        if (s_cutscenePrompt) lines.Add($"P2 is in a cutscene ({s_partnerCutsceneName}).  F7: join them   F8: stay here");
         if (lines.Count == 0 || !s_showToasts) return;
         // Only calls already proven safe by the P2 marker: the first toast build used
         // GetForegroundDrawList + CalcTextSize and crashed the game the moment it drew.
@@ -1287,6 +1289,12 @@ public class CoopNet {
                 PartnerTookPickup(key, item, wt);
                 break;
             }
+            case EvCutscene: {
+                bool start = r.ReadBoolean(); int id = r.ReadInt32(); string name = r.ReadString();
+                float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle();
+                PartnerCutscene(start, id, name, x, y, z);
+                break;
+            }
             case EvFlag: {
                 var g = new Guid(r.ReadBytes(16)); bool v = r.ReadBoolean();
                 ApplyRemoteFlag(g, v);
@@ -1352,7 +1360,7 @@ public class CoopNet {
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-    const int VK_F5 = 0x74, VK_F6 = 0x75;
+    const int VK_F5 = 0x74, VK_F6 = 0x75, VK_F7 = 0x76, VK_F8 = 0x77;
     static bool s_f5Down, s_f6Down;
 
     static bool GameFocused() {
@@ -1367,6 +1375,11 @@ public class CoopNet {
         if (f5 && !s_f5Down && s_role != Role.None) RequestAmmo();
         if (f6 && !s_f6Down && s_role != Role.None) GiveAmmoToPartner(s_remoteMainBullet, AmmoAskAmount, false);
         s_f5Down = f5; s_f6Down = f6;
+        bool f7 = focused && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        bool f8 = focused && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (f7 && !s_f7Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(true); }
+        if (f8 && !s_f8Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(false); }
+        s_f7Down = f7; s_f8Down = f8;
     }
 
     // ---------------- menu ----------------
@@ -2342,6 +2355,117 @@ public class CoopNet {
         ImGui.TreePop();
     }
 
+    // ---------------- cutscenes, boss fights and teleport (step 10) ----------------
+    // A cutscene starts when TimelineEventManager.setCurrentEventID runs, and ends with
+    // clearCurrentEventID. When mine starts, P2 gets a prompt: F7 teleports them next to me (in time
+    // for the scene, or the boss fight that follows it), F8 lets them carry on. Story flags from the
+    // cutscene sync on their own (step 8). While a cutscene plays on my screen, P2's body is hidden
+    // so it doesn't stand in the middle of the scene. "Teleport to P2" also works any time.
+    static bool s_cutsceneNotify = true;
+    static volatile bool s_inCutscene;
+    static bool s_cutscenePrompt, s_f7Down, s_f8Down;
+    static string s_partnerCutsceneName = "";
+    static float s_partnerCutX, s_partnerCutY, s_partnerCutZ;
+    static long s_promptUntil;
+    static volatile bool s_teleportRequested;
+    static float s_tpX, s_tpY, s_tpZ;
+    static bool s_ghostHiddenForCutscene;
+
+    [MethodHook(typeof(app.ropeway.gamemastering.TimelineEventManager), nameof(app.ropeway.gamemastering.TimelineEventManager.setCurrentEventID), MethodHookType.Pre, false)]
+    static PreHookResult OnCutsceneStart(Span<ulong> args) {
+        try {
+            if (s_unloaded || args.Length < 3) return PreHookResult.Continue;
+            int id = (int)(uint)args[2];
+            s_inCutscene = true;
+            if (s_role == Role.None || !s_cutsceneNotify) return PreHookResult.Continue;
+            string name = "";
+            try { name = app.ropeway.gamemastering.TimelineEventManager.getEventName((app.ropeway.timeline.TimelineDefine.EventID)id); } catch { }
+            if (string.IsNullOrEmpty(name)) name = ((app.ropeway.timeline.TimelineDefine.EventID)id).ToString();
+            float x = s_localX, y = s_localY, z = s_localZ;
+            SendEvent(EvCutscene, w => { w.Write(true); w.Write(id); w.Write(name); w.Write(x); w.Write(y); w.Write(z); });
+            API.LogInfo($"[CoopNet] cutscene started: {name} ({id}); told P2");
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.gamemastering.TimelineEventManager), nameof(app.ropeway.gamemastering.TimelineEventManager.clearCurrentEventID), MethodHookType.Pre, false)]
+    static PreHookResult OnCutsceneEnd(Span<ulong> args) {
+        try {
+            if (s_unloaded) return PreHookResult.Continue;
+            s_inCutscene = false;
+            if (s_role == Role.None || !s_cutsceneNotify) return PreHookResult.Continue;
+            SendEvent(EvCutscene, w => { w.Write(false); w.Write(0); w.Write(""); w.Write(0f); w.Write(0f); w.Write(0f); });
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    static void PartnerCutscene(bool start, int id, string name, float x, float y, float z) {
+        if (!start) {
+            if (s_cutscenePrompt) Toast("P2's cutscene ended");
+            s_cutscenePrompt = false;
+            return;
+        }
+        s_partnerCutsceneName = name; s_partnerCutX = x; s_partnerCutY = y; s_partnerCutZ = z;
+        s_cutscenePrompt = true;
+        s_promptUntil = s_clock.ElapsedMilliseconds + 60000;
+        Toast($"P2 started a cutscene ({name}). F7: join them   F8: stay here");
+    }
+
+    static void AnswerCutscenePrompt(bool join) {
+        s_cutscenePrompt = false;
+        if (join) RequestTeleport(s_partnerCutX, s_partnerCutY, s_partnerCutZ);
+        else Toast("Staying here");
+    }
+
+    static void RequestTeleport(float x, float y, float z) {
+        s_tpX = x; s_tpY = y; s_tpZ = z; s_teleportRequested = true;
+    }
+
+    static void DoTeleport() {
+        s_teleportRequested = false;
+        try {
+            var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            if (player == null) { Toast("No player to teleport"); return; }
+            var t = app.ropeway.CharacterHandler.REFType.GetRuntimeType().As<_System.Type>();
+            var c = player.getComponent(t);
+            var pos = Vec(s_tpX + 1f, s_tpY, s_tpZ); // land a step beside them
+            if (c != null) {
+                var ch = (c as IObject).As<app.ropeway.CharacterHandler>();
+                ch.warp(pos, player.Transform.Rotation);
+            } else {
+                player.Transform.Position = pos;
+            }
+            Toast("Teleported to P2");
+            API.LogInfo($"[CoopNet] teleported to ({s_tpX:F1}, {s_tpY:F1}, {s_tpZ:F1})");
+        } catch (Exception e) { Toast("Teleport failed: " + e.Message); }
+    }
+
+    static void UpdateCutscenes(long now) {
+        if (s_teleportRequested) DoTeleport();
+        if (s_cutscenePrompt && now > s_promptUntil) s_cutscenePrompt = false;
+        // hide P2's body while a cutscene plays on my screen
+        if (s_ghost != null) {
+            bool hide = s_inCutscene;
+            if (hide != s_ghostHiddenForCutscene) {
+                try { s_ghost.DrawSelf = !hide; } catch { }
+                s_ghostHiddenForCutscene = hide;
+            }
+        } else s_ghostHiddenForCutscene = false;
+    }
+
+    static void DrawCutsceneUI() {
+        if (!ImGui.TreeNode("Cutscenes and teleport (step 10)")) return;
+        ImGui.Checkbox("Tell P2 when a cutscene starts (they can press F7 to join)", ref s_cutsceneNotify);
+        ImGui.Text(s_inCutscene ? "A cutscene is playing here" : "No cutscene playing here");
+        if (s_cutscenePrompt) {
+            ImGui.Text($"P2 is in a cutscene: {s_partnerCutsceneName}");
+            if (ImGui.Button("Join them (F7)")) AnswerCutscenePrompt(true);
+            ImGui.SameLine(); if (ImGui.Button("Stay here (F8)")) AnswerCutscenePrompt(false);
+        }
+        if (s_remoteHasPlayer && ImGui.Button("Teleport to P2")) RequestTeleport(s_remoteX, s_remoteY, s_remoteZ);
+        ImGui.TreePop();
+    }
+
     static void DrawCharacterUI() {
         if (!ImGui.TreeNode("Characters (step 6)")) return;
         int scen = ScenarioCharacter();
@@ -2362,6 +2486,7 @@ public class CoopNet {
         ScanPickups(now);
         ScanWorldItems(now);
         UpdateEnemies(now);
+        UpdateCutscenes(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
         if (s_testAction != 0) RunTestAction();
         if (s_replayFlagIndex >= 0) ReplayFlagAsPartner();

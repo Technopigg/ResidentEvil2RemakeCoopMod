@@ -35,9 +35,9 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 10; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 11; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
     static int gameBullet;
@@ -56,6 +56,7 @@ static class FakePeer {
     static bool isHost;
     static double pingMs = -1;
     static float rx, ry, rz;
+    static float lastSentX, lastSentY, lastSentZ;
     static readonly object enemyLock = new();
     static List<(Guid id, float x, float y, float z, float yaw, int hp)> gameEnemies = new();
 
@@ -140,6 +141,7 @@ static class FakePeer {
                     yaw = h.yaw; anim = h.anim;
                 }
                 if (moveMode != 2) { standX = x; standY = y; standZ = z; standYaw = yaw; standAnim = anim; standSet = true; }
+                lastSentX = x; lastSentY = y; lastSentZ = z;
                 Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); w.Write(gameBullet);
                     int look = fakeLooksLike >= 0 ? fakeLooksLike : (gameLooksLike == 1 ? 0 : 1);
                     w.Write(look); w.Write(gameCostume); });
@@ -192,6 +194,13 @@ static class FakePeer {
                             Console.WriteLine($"Played back {n} flags, as if the partner tripped them");
                             break;
                         }
+                        case 'v': {
+                            float cx = lastSentX, cy = lastSentY, cz = lastSentZ;
+                            SendEvent(p2, EvCutscene, w => { w.Write(true); w.Write(10001); w.Write("FakePeer test cutscene"); w.Write(cx); w.Write(cy); w.Write(cz); });
+                            Console.WriteLine($"Started a pretend cutscene at ({cx:F1}, {cy:F1}, {cz:F1}). The game should offer F7 / F8");
+                            break;
+                        }
+                        case 'b': SendEvent(p2, EvCutscene, w => { w.Write(false); w.Write(0); w.Write(""); w.Write(0f); w.Write(0f); w.Write(0f); }); Console.WriteLine("Ended the pretend cutscene"); break;
                         case 'k': SendEnemyChange(p2, "Killed", hp => 0, 0); break;
                         case 'j': SendEnemyChange(p2, "Shot", hp => hp / 2, 0); break;
                         case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
@@ -239,6 +248,8 @@ FakePeer debug commands (click this window, then press a key):
              r  refuse gifts on/off (tests items coming back)
   Enemies    k  kill the enemy nearest you      j  halve its health
              n  move it 3 m (as if P2 owned it and it walked)
+  Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
+             b  end it
   Story      p  play back the flags saved in flags.txt
              x  clear flags.txt
   Other      h  show this list again     Ctrl+C  quit
@@ -278,6 +289,11 @@ FakePeer debug commands (click this window, then press a key):
                 uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
                 Console.WriteLine($"Game picked up item {item}{(wt > 0 ? $" / weapon {wt}" : "")} (spot {key:x8}); a real partner's copy would vanish now");
                 if (item >= 67 && wt <= 0) Console.WriteLine("  (key item: the game now holds it; if FakePeer quits, it would land in our item box)");
+                break;
+            }
+            case EvCutscene: {
+                bool start = r.ReadBoolean(); int id = r.ReadInt32(); string name = r.ReadString(); r.ReadSingle(); r.ReadSingle(); r.ReadSingle();
+                Console.WriteLine(start ? $"Game started cutscene {name} ({id}); a real partner would get the F7 join prompt" : "Game's cutscene ended");
                 break;
             }
             case EvFlag: {

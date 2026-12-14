@@ -155,3 +155,12 @@ aren't mapped.
   owner's position when it drifts more than 1.5 m.
 - Known gap: zombies in each game still choose their targets from that game's own player.
 - FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m.
+
+## Step 10: cutscenes, boss fights and teleport (protocol v11)
+
+- Hooks `TimelineEventManager.setCurrentEventID` / `clearCurrentEventID` to see cutscenes start and end.
+- When yours starts, P2 gets an on-screen prompt: **F7** teleports them next to you (in time for the scene,
+  or the boss fight it leads into), **F8** lets them carry on. The scene's story flags sync on their own.
+- While a cutscene plays on your screen, P2's body is hidden so it doesn't stand in the scene.
+- "Teleport to P2" in the menu works any time. Teleport uses `CharacterHandler.warp`.
+- FakePeer: `v` starts a pretend cutscene where FakePeer stands, `b` ends it.
