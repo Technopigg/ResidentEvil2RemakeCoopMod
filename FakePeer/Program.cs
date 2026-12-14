@@ -19,6 +19,7 @@
 //   w  pretend FakePeer (Claire) found the MQ 11 SMG, so a Leon game gets the W-870
 //   e  pretend FakePeer found the GM 79, so a Leon game gets the Lightning Hawk
 //   r  toggle refusing gifts (sends them back, to test the refund path)
+//   m  switch movement: follow you -> stand still -> walk in a circle
 //   p  play back every story flag recorded in flags.txt (pretend the partner tripped those triggers)
 //   c  clear flags.txt
 // FakePeer also answers the game's F5 ammo requests by sending what was asked for.
@@ -40,6 +41,8 @@ static class FakePeer {
     static int gameBullet;
     static int gameLooksLike = -1, gameCostume = 1;
     static int fakeLooksLike = -1;  // -1: the other lead from the game (Claire if the game is Leon); "leon"/"claire" args force it          // ammo item id of the game player's equipped gun
+    static int moveMode;  // 0 follow, 1 circle, 2 stand still ('m' cycles)
+    static bool standSet; static float standX, standY, standZ, standYaw; static byte[] standAnim;
     static bool refuseGifts;        // 'r' toggles: send every gift straight back, to test refunds
 
     static UdpClient udp;
@@ -66,6 +69,7 @@ static class FakePeer {
         if (Array.Exists(args, a => a.Equals("claire", StringComparison.OrdinalIgnoreCase))) fakeLooksLike = 1;
         args = Array.FindAll(args, a => !a.Equals("leon", StringComparison.OrdinalIgnoreCase) && !a.Equals("claire", StringComparison.OrdinalIgnoreCase));
         bool circle = Array.Exists(args, a => a.Equals("circle", StringComparison.OrdinalIgnoreCase));
+        moveMode = circle ? 1 : 0;
         if (circle) args = Array.FindAll(args, a => !a.Equals("circle", StringComparison.OrdinalIgnoreCase));
         isHost = host;
         int port = 39500;
@@ -99,7 +103,9 @@ static class FakePeer {
             if (to != null) {
                 float x, y, z, yaw;
                 byte[] anim;
-                if (circle || !rHas) {
+                if (moveMode == 2 && standSet) {
+                    x = standX; y = standY; z = standZ; yaw = standYaw; anim = standAnim;
+                } else if (moveMode == 1 || !rHas) {
                     double t = now / 1000.0;
                     float ox = rHas ? rx : -30f, oy = rHas ? ry : 0f, oz = rHas ? rz : -10f;
                     x = ox + 3f * (float)Math.Cos(t * 0.8); y = oy; z = oz + 3f * (float)Math.Sin(t * 0.8);
@@ -115,6 +121,7 @@ static class FakePeer {
                     x = h.x + 2f * (float)Math.Cos(h.yaw); y = h.y; z = h.z - 2f * (float)Math.Sin(h.yaw);
                     yaw = h.yaw; anim = h.anim;
                 }
+                if (moveMode != 2) { standX = x; standY = y; standZ = z; standYaw = yaw; standAnim = anim; standSet = true; }
                 Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); w.Write(gameBullet);
                     int look = fakeLooksLike >= 0 ? fakeLooksLike : (gameLooksLike == 1 ? 0 : 1);
                     w.Write(look); w.Write(gameCostume); });
@@ -160,6 +167,7 @@ static class FakePeer {
                             Console.WriteLine($"Played back {n} flags, as if the partner tripped them");
                             break;
                         }
+                        case 'm': moveMode = moveMode == 0 ? 2 : moveMode == 2 ? 1 : 0; Console.WriteLine("Movement: " + (moveMode == 0 ? "follow you" : moveMode == 1 ? "walk in a circle" : "stand still (walk up and look)")); break;
                         case 'c': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
                 }
