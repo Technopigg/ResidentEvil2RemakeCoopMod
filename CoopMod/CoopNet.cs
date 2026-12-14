@@ -642,7 +642,10 @@ public class CoopNet {
         ImGui.Text(s_markerOnScreen ? "Marker: on screen" : "Marker: off screen / behind you");
 
         ImGui.Separator();
-        ImGui.Text("Body test (step 4b)");
+        ImGui.Text($"Body test (step 4b)   build: protocol v{ProtocolVersion}");
+        ImGui.Text(s_remoteAppearanceType >= 0
+            ? $"Partner says they look like: {CharName(s_remoteAppearanceType)} (costume {s_remoteAppearanceCostume})"
+            : "Partner hasn't sent their look yet (old FakePeer or old build?), so Dress body copies yours");
         if (ImGui.Button("Scan survivor prefabs")) s_scanRequested = true;
         ImGui.SameLine();
         if (ImGui.Button("Remove body")) s_despawnRequested = true;
