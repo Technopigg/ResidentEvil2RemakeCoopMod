@@ -1752,6 +1752,43 @@ public class CoopNet {
         s_tradeBoxList = null;
     }
 
+    // ---------------- menus don't pause the world in co-op ----------------
+    // RE2 freezes the world for the inventory, map, item box, item inspection and pause menu by asking
+    // ObjectUpdateAndDrawRestrictManager.requestRestrictStart(MENU_PAUSE / INVENTORY / ITEM_DETAIL).
+    // With a partner connected the world has to keep going (for them, and for enemy and network sync),
+    // so those requests are turned into NONE before the game sees them: the menu still opens normally
+    // (its callback still runs), but zombies keep moving and can hurt you while you're in it, Dark Souls
+    // style. The matching "end" requests are rewritten the same way. Cutscenes, loading and event
+    // pauses are left alone. Off when nobody is connected.
+    static bool s_noMenuPause = true;
+    static int s_menuPausesSkipped;
+    static readonly int[] s_skippedOpen = new int[32];
+    static bool IsMenuPause(ulong t) => t == 2 || t == 3 || t == 4; // MENU_PAUSE, INVENTORY, ITEM_DETAIL
+
+    [MethodHook(typeof(app.ropeway.ObjectUpdateAndDrawRestrictManager), nameof(app.ropeway.ObjectUpdateAndDrawRestrictManager.requestRestrictStart), MethodHookType.Pre, false)]
+    static PreHookResult OnRestrictStart(Span<ulong> args) {
+        try {
+            if (s_unloaded || !s_noMenuPause || s_role == Role.None || !s_remoteHasPlayer || args.Length < 3) return PreHookResult.Continue;
+            ulong t = args[2] & 0xFFFFFFFF;
+            if (!IsMenuPause(t)) return PreHookResult.Continue;
+            args[2] = 0; // NONE: nothing gets frozen
+            s_skippedOpen[t]++; s_menuPausesSkipped++;
+            s_menuPauseLog = $"menu pause {t} skipped (world keeps running for P2)";
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.ObjectUpdateAndDrawRestrictManager), nameof(app.ropeway.ObjectUpdateAndDrawRestrictManager.requestRestrictEnd), MethodHookType.Pre, false)]
+    static PreHookResult OnRestrictEnd(Span<ulong> args) {
+        try {
+            if (s_unloaded || args.Length < 3) return PreHookResult.Continue;
+            ulong t = args[2] & 0xFFFFFFFF;
+            if (t < 32 && s_skippedOpen[t] > 0) { s_skippedOpen[t]--; args[2] = 0; } // only the ones we skipped
+        } catch { }
+        return PreHookResult.Continue;
+    }
+    static volatile string s_menuPauseLog;
+
     // ---------------- downed and revive ----------------
     // While a partner is connected, damage that would kill you leaves you on 1 HP and "downed":
     // you can't move, enemies leave you for your partner, and a bleed-out timer runs. Your partner
@@ -2321,6 +2358,7 @@ public class CoopNet {
         if (!ImGui.TreeNode("Downed and revive")) return;
         ImGui.Checkbox("Go down instead of dying while P2 is connected", ref s_downedEnabled);
         ImGui.Checkbox("Saves: only the host saves (guest autosaves with them)", ref s_hostOnlySaves);
+        ImGui.Checkbox($"Menus don't pause the world while P2 is connected ({s_menuPausesSkipped} skipped)", ref s_noMenuPause);
         ImGui.Checkbox("After a load, the guest joins the host if far away", ref s_joinHostAfterLoad);
         ImGui.SliderFloat("Bleed-out time (s)", ref s_bleedOutSec, 15f, 180f, "%.0f");
         ImGui.Text($"Me: {(s_out ? "OUT" : s_downed ? "DOWN" : "up")}   P2: {(s_partnerOut ? "OUT" : s_partnerDowned ? "DOWN" : "up")}   downs {s_downCount}, revives {s_reviveCount}   (hp hooks on: {(s_myHpAddr != 0 ? "yes" : "no")})");
@@ -3734,6 +3772,7 @@ public class CoopNet {
         UpdateEnemies(now);
         UpdateCutscenes(now);
         UpdateSaves(now);
+        if (s_menuPauseLog != null) { API.LogInfo("[CoopNet] " + s_menuPauseLog); s_menuPauseLog = null; }
         if (s_openTradeBoxRequested) { s_openTradeBoxRequested = false; OpenTradeBox(); }
         UpdateTradeBox(now);
         if (s_testGetUp) { s_testGetUp = false; if (s_out) LeaveOut(true); else GetUp("test button", true); }

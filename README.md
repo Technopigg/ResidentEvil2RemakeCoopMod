@@ -232,3 +232,8 @@ aren't mapped.
 - FakePeer: `c` pretends FakePeer (as host) saved; start FakePeer with `host` so the game joins as the guest.
 - The debug shell drop stays hidden: the game's item spots can't create working pickups at a new place
   (they float and can't be picked up). "Simulate partner-marked shell pickup" covers that test instead.
+- **Menus don't pause in co-op**: with a partner connected, the inventory, map, item box, item inspection and
+  pause menu no longer freeze the world. Their `ObjectUpdateAndDrawRestrictManager.requestRestrictStart`
+  (MENU_PAUSE / INVENTORY / ITEM_DETAIL) is rewritten to NONE, and the matching end too. The menu opens as
+  usual, but zombies keep moving and can hurt you while you're in it. Cutscene, loading and event pauses are
+  untouched. Menu toggle (Downed and revive section).
