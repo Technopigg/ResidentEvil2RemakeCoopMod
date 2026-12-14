@@ -19,9 +19,10 @@
 //   w  pretend FakePeer (Claire) found the MQ 11 SMG, so a Leon game gets the W-870
 //   e  pretend FakePeer found the GM 79, so a Leon game gets the Lightning Hawk
 //   r  toggle refusing gifts (sends them back, to test the refund path)
-//   m  switch movement: follow you -> stand still -> walk in a circle
+//   f / s / o  follow you, stand still, walk in a circle
 //   p  play back every story flag recorded in flags.txt (pretend the partner tripped those triggers)
-//   c  clear flags.txt
+//   x  clear flags.txt
+//   h  print the command list
 // FakePeer also answers the game's F5 ammo requests by sending what was asked for.
 // Every story flag the game sends is printed and appended to flags.txt (next to where you run it).
 
@@ -88,7 +89,7 @@ static class FakePeer {
             peer = new IPEndPoint(IPAddress.Parse(ip), port);
             Console.WriteLine($"FakePeer joining {peer}. Press Host in the game first.");
         }
-        Console.WriteLine("Ctrl+C to quit.\n");
+        PrintHelp();
 
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; running = false; };
         new Thread(ReceiveLoop) { IsBackground = true }.Start();
@@ -145,9 +146,16 @@ static class FakePeer {
             if (!Console.IsInputRedirected) {
                 while (Console.KeyAvailable) {
                     var key = Console.ReadKey(true).KeyChar;
+                    char k = char.ToLowerInvariant(key);
+                    if (k == 'h' || k == '?') { PrintHelp(); continue; }
+                    if (k == 'f' || k == 's' || k == 'o') {
+                        moveMode = k == 'f' ? 0 : k == 'o' ? 1 : 2;
+                        Console.WriteLine("Movement: " + (moveMode == 0 ? "follow you" : moveMode == 1 ? "walk in a circle" : "stand still (walk up and look)"));
+                        continue;
+                    }
                     IPEndPoint p2; lock (peerLock) p2 = peer;
                     if (p2 == null) { Console.WriteLine("Not connected yet"); continue; }
-                    switch (char.ToLowerInvariant(key)) {
+                    switch (k) {
                         case 'a': SendEvent(p2, EvAmmoRequest, w => { w.Write(gameBullet); w.Write(15); }); Console.WriteLine($"Asked the game for ammo item {gameBullet}"); break;
                         case 'g': if (gameBullet == 0) { Console.WriteLine("Game has no gun equipped"); break; }
                                   SendEvent(p2, EvItemGift, w => { w.Write((byte)0); w.Write(gameBullet); w.Write(10); w.Write(0); w.Write("ammo"); }); Console.WriteLine("Gave the game 10 rounds"); break;
@@ -167,8 +175,7 @@ static class FakePeer {
                             Console.WriteLine($"Played back {n} flags, as if the partner tripped them");
                             break;
                         }
-                        case 'm': moveMode = moveMode == 0 ? 2 : moveMode == 2 ? 1 : 0; Console.WriteLine("Movement: " + (moveMode == 0 ? "follow you" : moveMode == 1 ? "walk in a circle" : "stand still (walk up and look)")); break;
-                        case 'c': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
+                        case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
                 }
             }
@@ -199,6 +206,21 @@ static class FakePeer {
             Send(to, w => { w.Write(MsgReliable); w.Write(id); w.Write(ev); body(w); });
             Thread.Sleep(30);
         }
+    }
+
+    static void PrintHelp() {
+        Console.WriteLine(@"
+FakePeer debug commands (click this window, then press a key):
+  Movement   f  follow you (default)     s  stand still     o  walk in a circle
+  Items      w  'found' MQ 11 SMG -> game gets the W-870
+             e  'found' GM 79     -> game gets the Lightning Hawk
+             g  give the game 10 rounds for its gun
+             a  ask the game for ammo (like F5)
+             r  refuse gifts on/off (tests items coming back)
+  Story      p  play back the flags saved in flags.txt
+             x  clear flags.txt
+  Other      h  show this list again     Ctrl+C  quit
+");
     }
 
     static void HandleEvent(BinaryReader r, IPEndPoint src) {
