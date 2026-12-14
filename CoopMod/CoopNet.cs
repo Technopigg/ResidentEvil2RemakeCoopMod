@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 9; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync
+    const int ProtocolVersion = 10; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -683,6 +683,7 @@ public class CoopNet {
         DrawCharacterUI();
         DrawWorldUI();
         DrawFlagUI();
+        DrawEnemyUI();
         DrawTestToolsUI();
         DrawItemsUI();
         ImGui.Separator();
@@ -902,6 +903,7 @@ public class CoopNet {
                 s_pingMs = (s_clock.ElapsedTicks - sentTicks) * 1000.0 / Stopwatch.Frequency;
                 break;
             }
+            case MsgEnemies: ReadEnemyPacket(r); break;
             case MsgState: {
                 uint seq = r.ReadUInt32();
                 if (seq <= s_remoteSeq && s_remoteSeq - seq < 1000) return; // old or duplicate
@@ -945,7 +947,7 @@ public class CoopNet {
     // can't take it (full inventory) it sends it back as GiftRefused, so items are never duplicated
     // or lost.
 
-    const byte MsgReliable = 6, MsgAck = 7;
+    const byte MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
     const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8;
     const byte GiftItem = 0, GiftWeapon = 1;
 
@@ -2207,6 +2209,139 @@ public class CoopNet {
         ImGui.Unindent();
     }
 
+    // ---------------- enemy sync (step 9) ----------------
+    // Both games run their own enemies; this keeps them in step:
+    // - Identity: EnemyController.ContextGUID, which comes from the level data, so the same zombie has
+    //   the same id on both PCs. Enemies without a match are left alone.
+    // - Health: "lowest wins". Each side sends the HP it sees; if the partner's is lower, the
+    //   difference is applied here as damage, so either player's shots count and deaths play normally.
+    // - Position: the player nearer to an enemy owns it (ties go to the host). The owner sends where
+    //   it is; the other side snaps it there when it drifts more than 1.5 m.
+    // Known gap: each game's zombies still pick their targets from that game's own player.
+    static bool s_syncEnemies = true;
+    struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp; }
+    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; }
+    static readonly Dictionary<Guid, LocalEnemy> s_enemies = new();
+    static readonly object s_enemyInLock = new();
+    static List<EnemyNet> s_enemyIn;
+    static long s_lastEnemyScan, s_lastEnemySend;
+    static int s_enemyDamageApplied, s_enemySnaps, s_enemyMatched, s_enemyPacketsIn;
+    static _System.Type s_enemyType;
+    static string s_enemyStatus = "";
+
+    static Guid ToGuid(_System.Guid g) { try { return Guid.Parse(g.ToString()); } catch { return Guid.Empty; } }
+
+    static void ScanEnemies() {
+        s_enemyType ??= app.ropeway.EnemyController.REFType.GetRuntimeType().As<_System.Type>();
+        var found = via.SceneManager.CurrentScene.findComponents(s_enemyType);
+        var alive = new HashSet<Guid>();
+        foreach (var c in found) {
+            if (c == null) continue;
+            try {
+                var ec = (c as IObject).As<app.ropeway.EnemyController>();
+                var id = ToGuid(ec.ContextGUID);
+                if (id == Guid.Empty) continue;
+                alive.Add(id);
+                if (!s_enemies.ContainsKey(id))
+                    s_enemies[id] = new LocalEnemy { Ctrl = ec, Go = c.GameObject, Hp = ec.HitPoint };
+            } catch { }
+        }
+        foreach (var k in new List<Guid>(s_enemies.Keys)) if (!alive.Contains(k)) s_enemies.Remove(k);
+    }
+
+    static bool IOwn(float ex, float ez) {
+        if (!s_remoteHasPlayer) return true;
+        float dm = (ex - s_localX) * (ex - s_localX) + (ez - s_localZ) * (ez - s_localZ);
+        float dp = (ex - s_remoteX) * (ex - s_remoteX) + (ez - s_remoteZ) * (ez - s_remoteZ);
+        return dm < dp || (dm == dp && s_role == Role.Host);
+    }
+
+    static void UpdateEnemies(long now) {
+        if (!s_syncEnemies || s_role == Role.None) { s_enemies.Clear(); return; }
+        try {
+            if (now - s_lastEnemyScan > 1000) { s_lastEnemyScan = now; ScanEnemies(); }
+            List<EnemyNet> incoming;
+            lock (s_enemyInLock) { incoming = s_enemyIn; s_enemyIn = null; }
+            if (incoming != null) ApplyEnemies(incoming);
+            if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
+            s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's.  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}";
+        } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
+    }
+
+    static void SendEnemies() {
+        var list = new List<EnemyNet>();
+        foreach (var kv in s_enemies) {
+            try {
+                var p = kv.Value.Go.Transform.Position;
+                float dx = p.x - s_localX, dz = p.z - s_localZ;
+                if (dx * dx + dz * dz > 40f * 40f) continue; // only what's around me
+                var q = kv.Value.Go.Transform.Rotation;
+                int hp = kv.Value.Hp?.CurrentHitPoint ?? 0;
+                list.Add(new EnemyNet { Id = kv.Key, Owned = IOwn(p.x, p.z), X = p.x, Y = p.y, Z = p.z, Yaw = YawFromQuat(q.x, q.y, q.z, q.w), Hp = hp });
+                if (list.Count >= 32) break;
+            } catch { }
+        }
+        if (list.Count == 0) return;
+        IPEndPoint peer; lock (s_lock) peer = s_peer;
+        if (peer == null) return;
+        Send(peer, w => {
+            w.Write(MsgEnemies); w.Write((byte)list.Count);
+            foreach (var e in list) { w.Write(e.Id.ToByteArray()); w.Write(e.Owned); w.Write(e.X); w.Write(e.Y); w.Write(e.Z); w.Write(e.Yaw); w.Write(e.Hp); }
+        });
+    }
+
+    static void ReadEnemyPacket(BinaryReader r) { // network thread
+        int n = r.ReadByte();
+        var list = new List<EnemyNet>(n);
+        for (int i = 0; i < n; i++)
+            list.Add(new EnemyNet { Id = new Guid(r.ReadBytes(16)), Owned = r.ReadBoolean(), X = r.ReadSingle(), Y = r.ReadSingle(), Z = r.ReadSingle(), Yaw = r.ReadSingle(), Hp = r.ReadInt32() });
+        lock (s_enemyInLock) s_enemyIn = list; // only the newest packet matters
+        s_enemyPacketsIn++;
+    }
+
+    static void ApplyEnemies(List<EnemyNet> list) {
+        int matched = 0;
+        foreach (var e in list) {
+            if (!s_enemies.TryGetValue(e.Id, out var le)) continue;
+            matched++;
+            try {
+                // health: lowest wins
+                var hp = le.Hp;
+                if (hp != null && hp.IsLive) {
+                    int mine = hp.CurrentHitPoint;
+                    if (e.Hp < mine) {
+                        int dmg = mine - Math.Max(0, e.Hp);
+                        if (e.Hp <= 0) { hp.addDamage(mine); if (hp.IsLive) try { le.Ctrl.applyDead(); } catch { } }
+                        else hp.addDamage(dmg);
+                        s_enemyDamageApplied++;
+                    }
+                }
+                // position: follow the owner
+                if (e.Owned && hp != null && hp.IsLive) {
+                    var t = le.Go.Transform;
+                    var p = t.Position;
+                    float dx = e.X - p.x, dy = e.Y - p.y, dz = e.Z - p.z;
+                    if (dx * dx + dy * dy + dz * dz > 1.5f * 1.5f) {
+                        t.Position = Vec(e.X, e.Y, e.Z);
+                        var rot = t.Rotation; float h = e.Yaw * 0.5f;
+                        rot.x = 0f; rot.y = MathF.Sin(h); rot.z = 0f; rot.w = MathF.Cos(h);
+                        t.Rotation = rot;
+                        s_enemySnaps++;
+                    }
+                }
+            } catch { }
+        }
+        s_enemyMatched = matched;
+    }
+
+    static void DrawEnemyUI() {
+        if (!ImGui.TreeNode("Enemies (step 9)")) return;
+        ImGui.Checkbox("Sync enemies (same zombies, health and positions on both PCs)", ref s_syncEnemies);
+        ImGui.TextWrapped(s_enemyStatus);
+        ImGui.Text($"Enemy packets from P2: {s_enemyPacketsIn}");
+        ImGui.TreePop();
+    }
+
     static void DrawCharacterUI() {
         if (!ImGui.TreeNode("Characters (step 6)")) return;
         int scen = ScenarioCharacter();
@@ -2226,6 +2361,7 @@ public class CoopNet {
         KeepGhostDressed();
         ScanPickups(now);
         ScanWorldItems(now);
+        UpdateEnemies(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
         if (s_testAction != 0) RunTestAction();
         if (s_replayFlagIndex >= 0) ReplayFlagAsPartner();

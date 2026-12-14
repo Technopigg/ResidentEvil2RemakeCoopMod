@@ -145,3 +145,13 @@ Co-op Net > "Show test tools" (off by default): put any item id into your invent
 pickup in front of you (re-uses an empty item spot from the area), drop a box of shotgun shells, or pretend
 P2 picked up an item (for the key item disconnect test). No teleport yet: the game's room coordinates
 aren't mapped.
+
+## Step 9: enemy sync (protocol v10)
+
+- Enemies are matched by `EnemyController.ContextGUID` (from the level data, the same on both PCs).
+- Health, lowest wins: each side sends the HP it sees; a lower HP from the partner is applied as damage,
+  so either player's shots count and deaths play out normally in both games.
+- Position: the player nearer an enemy owns it (ties go to the host). The other game snaps it to the
+  owner's position when it drifts more than 1.5 m.
+- Known gap: zombies in each game still choose their targets from that game's own player.
+- FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m.

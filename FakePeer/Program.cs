@@ -27,6 +27,7 @@
 // Every story flag the game sends is printed and appended to flags.txt (next to where you run it).
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -34,8 +35,8 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 9; // keep in sync with CoopNet.cs
-    const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7;
+    const int ProtocolVersion = 10; // keep in sync with CoopNet.cs
+    const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
     const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
@@ -55,6 +56,22 @@ static class FakePeer {
     static bool isHost;
     static double pingMs = -1;
     static float rx, ry, rz;
+    static readonly object enemyLock = new();
+    static List<(Guid id, float x, float y, float z, float yaw, int hp)> gameEnemies = new();
+
+    // Pretend our copy of the enemy nearest the game's player changed: hp < 0 keeps the game's hp.
+    static void SendEnemyChange(IPEndPoint to, string what, Func<int, int> hpChange, float moveBy) {
+        (Guid id, float x, float y, float z, float yaw, int hp) best = default; float bestD = float.MaxValue;
+        lock (enemyLock) foreach (var e in gameEnemies) {
+            float d = (e.x - rx) * (e.x - rx) + (e.z - rz) * (e.z - rz);
+            if (e.hp > 0 && d < bestD) { bestD = d; best = e; }
+        }
+        if (bestD == float.MaxValue) { Console.WriteLine("The game hasn't reported any living enemies near it"); return; }
+        int hp = hpChange(best.hp);
+        float x = best.x + moveBy, z = best.z;
+        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(best.id.ToByteArray()); w.Write(moveBy != 0); w.Write(x); w.Write(best.y); w.Write(z); w.Write(best.yaw); w.Write(hp); });
+        Console.WriteLine($"{what}: enemy {best.id.ToString().Substring(0, 8)} {MathF.Sqrt(bestD):F1} m from you, hp {best.hp} -> {hp}{(moveBy != 0 ? $", moved {moveBy} m" : "")}");
+    }
     static bool rHas;
     static uint rSeq;
     static int packetsIn;
@@ -175,6 +192,9 @@ static class FakePeer {
                             Console.WriteLine($"Played back {n} flags, as if the partner tripped them");
                             break;
                         }
+                        case 'k': SendEnemyChange(p2, "Killed", hp => 0, 0); break;
+                        case 'j': SendEnemyChange(p2, "Shot", hp => hp / 2, 0); break;
+                        case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
                         case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
                 }
@@ -217,6 +237,8 @@ FakePeer debug commands (click this window, then press a key):
              g  give the game 10 rounds for its gun
              a  ask the game for ammo (like F5)
              r  refuse gifts on/off (tests items coming back)
+  Enemies    k  kill the enemy nearest you      j  halve its health
+             n  move it 3 m (as if P2 owned it and it walked)
   Story      p  play back the flags saved in flags.txt
              x  clear flags.txt
   Other      h  show this list again     Ctrl+C  quit
@@ -335,6 +357,17 @@ FakePeer debug commands (click this window, then press a key):
                         break;
                     }
                     case MsgAck: r.ReadUInt32(); break;
+                    case MsgEnemies: {
+                        int n = r.ReadByte();
+                        var list = new List<(Guid id, float x, float y, float z, float yaw, int hp)>();
+                        for (int i = 0; i < n; i++) {
+                            var id = new Guid(r.ReadBytes(16)); r.ReadBoolean();
+                            float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle(), yaw = r.ReadSingle(); int hp = r.ReadInt32();
+                            list.Add((id, x, y, z, yaw, hp));
+                        }
+                        lock (enemyLock) gameEnemies = list;
+                        break;
+                    }
                     case MsgBye:
                         Console.WriteLine("Game disconnected");
                         connected = false; rHas = false;
