@@ -1800,17 +1800,68 @@ public class CoopNet {
         } catch (Exception e) { API.LogError("[CoopNet] couldn't save boxed key list: " + e.Message); }
     }
 
-    static bool PutInItemBox(int item, int count) {
-        var im = API.GetManagedSingletonT<app.ropeway.gamemastering.InventoryManager>();
-        if (im == null) return false;
+    // The item box is ItemLockerManager's save data: a fixed list of ItemData slots (blank = empty).
+    // (InventoryManager.addStock, tried first, turned out to add to the *inventory*.)
+    static REFrameworkNET.Collections.IList<app.ropeway.gamemastering.InventoryManager.ItemData> ItemBoxList() {
         try {
-            var mo = app.ropeway.gamemastering.InventoryManager.StockItem.REFType.CreateInstance(0);
-            var st = (mo as IObject).As<app.ropeway.gamemastering.InventoryManager.StockItem>();
-            st.setStock((app.ropeway.gamemastering.Item.ID)item, (app.ropeway.EquipmentDefine.WeaponType)0, (app.ropeway.gamemastering.Item.ID)0, count);
-            if (im.addStock(st)) return true;
-        } catch (Exception e) { API.LogInfo("[CoopNet] addStock failed, trying the typewriter path: " + e.Message); }
-        try { im.addSelectedStockForTypeWriter((app.ropeway.gamemastering.Item.ID)item, count); return true; }
-        catch (Exception e) { API.LogError("[CoopNet] item box add failed: " + e.Message); return false; }
+            var lm = API.GetManagedSingletonT<app.ropeway.gamemastering.ItemLockerManager>();
+            var items = lm?.gameSaveData?.SaveData?.Items;
+            if (items != null && items.Count > 0) return items;
+        } catch { }
+        try { // fallback: a box in the scene
+            var t = app.ropeway.gimmick.action.GimmickItemLockerControl.REFType.GetRuntimeType().As<_System.Type>();
+            foreach (var c in via.SceneManager.CurrentScene.findComponents(t)) {
+                var box = (c as IObject).As<app.ropeway.gimmick.action.GimmickItemLockerControl>();
+                var items = box?.StorageItems;
+                if (items != null && items.Count > 0) return items;
+            }
+        } catch { }
+        return null;
+    }
+
+    static int ItemBoxCount(int item) {
+        var items = ItemBoxList();
+        if (items == null) return 0;
+        int n = 0;
+        for (int i = 0; i < items.Count; i++) {
+            var d = items[i];
+            if (d == null || d.isBlank()) continue;
+            var di = d.DefaultItem;
+            if (di != null && (int)di.ItemId == item) n += di.Count;
+        }
+        return n;
+    }
+
+    static bool PutInItemBox(int item, int count) {
+        var items = ItemBoxList();
+        if (items == null) { API.LogError("[CoopNet] item box list not found"); return false; }
+        int before = ItemBoxCount(item);
+        for (int i = 0; i < items.Count; i++) {
+            var d = items[i];
+            if (d == null || !d.isBlank()) continue;
+            d.setItem((app.ropeway.gamemastering.Item.ID)item, count);
+            bool ok = ItemBoxCount(item) > before;
+            API.LogInfo($"[CoopNet] item box slot {i}: {DescribeItem(item, 0)} x{count} {(ok ? "added" : "NOT added")}");
+            return ok;
+        }
+        API.LogError("[CoopNet] item box is full");
+        return false;
+    }
+
+    static int TakeFromItemBox(int item, int count) {
+        var items = ItemBoxList();
+        if (items == null) return 0;
+        int taken = 0;
+        for (int i = 0; i < items.Count && taken < count; i++) {
+            var d = items[i];
+            if (d == null || d.isBlank()) continue;
+            var di = d.DefaultItem;
+            if (di == null || (int)di.ItemId != item) continue;
+            int here = di.Count, use = Math.Min(here, count - taken);
+            if (use >= here) d.setBlank(); else di.Count = here - use;
+            taken += use;
+        }
+        return taken;
     }
 
     static void BoxPartnerKeys() {
@@ -1845,7 +1896,7 @@ public class CoopNet {
                 int fromInv = Math.Min(inInv, left);
                 if (fromInv > 0) { inv.reduceSlot((app.ropeway.gamemastering.Item.ID)kv.Key, fromInv); taken += fromInv; left -= fromInv; }
                 if (left > 0 && im != null) {
-                    int fromBox = im.reduceItem((app.ropeway.gamemastering.Item.ID)kv.Key, left);
+                    int fromBox = TakeFromItemBox(kv.Key, left);
                     if (fromBox > 0) { taken += Math.Min(fromBox, left); left -= Math.Min(fromBox, left); }
                 }
             } catch (Exception e) { API.LogError("[CoopNet] taking back key item failed: " + e.Message); }
@@ -2007,26 +2058,40 @@ public class CoopNet {
         API.LogInfo("[CoopNet] test: " + s_testStatus);
     }
 
-    // Re-use an empty item spot from the scene: give it a new item and move it in front of me.
+    // Put a pickup in front of me. First choice: an existing pickup of that item somewhere in the
+    // loaded areas, moved here (always works). Otherwise: re-use an empty item spot with a fresh
+    // GUID (the game skips spots it remembers as already picked up) and ask it to create the item.
     static string SpawnPickup(int item, int count) {
         s_itemPosType ??= app.ropeway.item.ItemPositions.REFType.GetRuntimeType().As<_System.Type>();
         var found = via.SceneManager.CurrentScene.findComponents(s_itemPosType);
-        app.ropeway.item.ItemPositions spot = null;
+        app.ropeway.item.ItemPositions same = null, empty = null;
+        float bestD = float.MaxValue;
         foreach (var c in found) {
             if (c == null) continue;
             var ip = (c as IObject).As<app.ropeway.item.ItemPositions>();
-            if (!ip.hasChild()) { spot = ip; break; }
+            bool has = ip.hasChild();
+            if (has && (int)ip.InitializeItemId == item && (int)ip.InitializeWeaponId <= 0) {
+                var p = (c as IObject).As<via.Component>().GameObject.Transform.Position;
+                float dx = p.x - s_localX, dz = p.z - s_localZ, d = dx * dx + dz * dz;
+                if (d > 4f && d < bestD) { bestD = d; same = ip; } // skip ones already at my feet
+            } else if (!has && empty == null) empty = ip;
         }
-        if (spot == null) return "No empty item spot in this area to re-use";
-        var go = (spot as IObject).As<via.Component>().GameObject;
         float fx = MathF.Sin(s_localYaw), fz = MathF.Cos(s_localYaw);
-        go.Transform.Position = Vec(s_localX + fx, s_localY + 0.05f, s_localZ + fz);
-        spot.InitializeWeaponId = (app.ropeway.EquipmentDefine.WeaponType)0;
-        spot.InitializeItemId = (app.ropeway.gamemastering.Item.ID)item;
-        spot.InitializeCount = count;
-        spot.createInitializeItem();
+        var here = Vec(s_localX + fx, s_localY + 0.05f, s_localZ + fz);
         s_lastWorldFull = 0; s_lastPickupFullScan = 0; // let the trackers see it straight away
-        return spot.hasChild() ? $"Dropped {DescribeItem(item, 0)} x{count} in front of you" : $"Spot moved, but the game didn't create {DescribeItem(item, 0)} (see log)";
+        if (same != null) {
+            (same as IObject).As<via.Component>().GameObject.Transform.Position = here;
+            try { same.updateLocation(); } catch { }
+            return $"Brought a {DescribeItem(item, 0)} pickup from {MathF.Sqrt(bestD):F0} m away to you";
+        }
+        if (empty == null) return "No pickup of that item and no empty item spot in the loaded areas";
+        (empty as IObject).As<via.Component>().GameObject.Transform.Position = here;
+        try { empty.getNewGuid(); } catch { }
+        empty.InitializeWeaponId = (app.ropeway.EquipmentDefine.WeaponType)0;
+        empty.InitializeItemId = (app.ropeway.gamemastering.Item.ID)item;
+        empty.InitializeCount = count;
+        empty.createInitializeItem();
+        return empty.hasChild() ? $"Created {DescribeItem(item, 0)} x{count} in front of you" : $"No {DescribeItem(item, 0)} pickup nearby to bring, and the game wouldn't create one (see log)";
     }
 
     static void DrawTestToolsUI() {
