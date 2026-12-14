@@ -1175,8 +1175,12 @@ public class CoopNet {
         } else {
             int id = (int)slot.ItemID;
             count = Math.Clamp(count, 1, slot.Number);
-            int removed = inv.reduceSlot(index, count);
-            if (removed <= 0) removed = count; // some builds return what's left rather than what was removed
+            int before = CountItem(inv, id);
+            inv.reduceSlot(index, count);
+            int after = CountItem(inv, id);
+            API.LogInfo($"[CoopNet] give {name}: had {before}, asked to send {count}, now {after}");
+            if (before - after <= 0) { Toast($"Couldn't take {name} out of your inventory, nothing sent"); return; }
+            count = Math.Min(count, before - after);
             SendEvent(EvItemGift, w => { w.Write(GiftItem); w.Write(id); w.Write(count); w.Write(0); w.Write(name); },
                       () => s_failed.Enqueue(() => { AddItem(id, count); Toast($"{name} x{count} couldn't be sent, kept it"); }));
             Toast($"Sent {name} x{count} to P2");
@@ -1222,9 +1226,14 @@ public class CoopNet {
             return;
         }
         inv.reduceSlot((app.ropeway.gamemastering.Item.ID)bullet, give);
+        // only send what actually left my inventory
+        int after = CountItem(inv, bullet), taken = have - after;
+        API.LogInfo($"[CoopNet] ammo {name}: had {have}, asked to send {give}, now {after}");
+        if (taken <= 0) { Toast("Couldn't take the ammo out of your inventory, nothing sent"); return; }
+        give = Math.Min(give, taken);
         SendEvent(EvItemGift, w => { w.Write(GiftItem); w.Write(bullet); w.Write(give); w.Write(0); w.Write("ammo"); },
                   () => s_failed.Enqueue(() => { AddItem(bullet, give); Toast("Ammo couldn't be sent, kept it"); }));
-        Toast($"Sent {give} ammo to P2");
+        Toast($"Sent {give} ammo to P2 ({after} left)");
     }
 
     // ---------------- weapon finds ----------------
