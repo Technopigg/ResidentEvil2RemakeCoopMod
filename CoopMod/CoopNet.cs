@@ -274,6 +274,7 @@ public class CoopNet {
         if (s_scanRequested) { s_scanRequested = false; ScanPrefabs(); }
         if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); s_lastSpawnIndex = -1; } // manual removal: don't bring it back
         if (s_partnerBodyRequested) { s_partnerBodyRequested = false; SpawnPartnerBody(); }
+        if (s_borrowBanksRequested) { s_borrowBanksRequested = false; if (s_ghost != null) BorrowBanks(); }
         int idx = s_spawnRequest;
         if (idx >= 0) { s_spawnRequest = -1; SpawnGhost(idx); }
         int li = s_loadRequest;
@@ -557,6 +558,26 @@ public class CoopNet {
         return c == null ? null : (c as IObject).As<via.motion.Motion>();
     }
 
+    // Copy my player's dynamic motion banks onto the body, so a body built on another skeleton
+    // (Claire's) can still play the motions the other player's game sends (Leon's bank 10000 etc).
+    static volatile bool s_borrowBanksRequested;
+    static void BorrowBanks() {
+        try {
+            var mine = GetMotion(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
+            var body = GetMotion(s_ghost);
+            if (mine == null || body == null) { s_animStatus = "Borrow banks: no player or no body"; return; }
+            int myCount = mine.getDynamicMotionBankCount(), bodyCount = body.getDynamicMotionBankCount();
+            if (myCount <= 0) { s_animStatus = "Borrow banks: your player has no dynamic banks to share"; return; }
+            body.setDynamicMotionBankCount(bodyCount + myCount);
+            for (int i = 0; i < myCount; i++) body.setDynamicMotionBank(bodyCount + i, mine.getDynamicMotionBank(i));
+            s_animStatus = $"Borrowed {myCount} motion banks (body had {bodyCount})";
+            API.LogInfo("[CoopNet] " + s_animStatus);
+        } catch (Exception e) {
+            s_animStatus = "Borrow banks failed: " + e.Message;
+            API.LogError("[CoopNet] " + s_animStatus);
+        }
+    }
+
     static void ReadLocalMotion(via.GameObject player) {
         try {
             var motion = GetMotion(player);
@@ -661,6 +682,8 @@ public class CoopNet {
         if (ImGui.Button("Scan survivor prefabs")) s_scanRequested = true;
         ImGui.SameLine();
         if (ImGui.Button("Spawn partner body")) s_partnerBodyRequested = true;
+        ImGui.SameLine();
+        if (ImGui.Button("Borrow my animation banks")) s_borrowBanksRequested = true;
         ImGui.TextWrapped("Spawn partner body uses the campaign lead's skeleton (ACTOR PL0000 in Leon's campaign) dressed as the partner, "
                         + "because the partner really plays on that skeleton, so all its animations exist. A Claire skeleton lacks Leon's banks and T-poses.");
         ImGui.SameLine();
@@ -1618,7 +1641,7 @@ public class CoopNet {
         ImGui.Text($"Campaign: {CharName(scen)}.  You play: {CharName(MyCharacter())}.  Partner looks like: {CharName(s_remoteAppearanceType)}");
         ImGui.Checkbox("I play the partner character (on automatically when you Join)", ref s_playAsPartner);
         ImGui.Checkbox("Split ammo pickups: every other one is the partner's ammo (both PCs need this on)", ref s_splitAmmo);
-        ImGui.Text($"Ammo pickups nearby: {s_pickupsPartner} are the partner's, {s_pickupsLead} are the lead's. Converted so far: {s_pickupsConverted}");
+        ImGui.Text($"Loaded ammo pickups: {s_pickupsPartner} marked for the partner, {s_pickupsLead} for the lead. Partner pickups you've taken: {s_pickupsConverted}");
         if (s_pickupStatus.Length > 0) ImGui.Text(s_pickupStatus);
         if (s_charStatus.Length > 0) ImGui.Text(s_charStatus);
         ImGui.Text("Counterpart guns:");
