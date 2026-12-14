@@ -1667,6 +1667,7 @@ public class CoopNet {
             var list = ManagedObject.ToManagedObject(listAddr);
             var td = list.GetTypeDefinition();
             s_boxListType ??= td?.FullName;
+            if (!s_tradeBoxOpen && s_realBoxList == null) { try { s_realBoxList = list.Globalize(); } catch { } }
             object count = null; try { count = list.Call("get_Count", new object[0]); } catch { }
             API.LogInfo($"[CoopNet] item box opened: list type {td?.FullName}, {count} entries{(s_tradeBoxOpen ? " (trade box)" : "")}");
         } catch (Exception e) { API.LogInfo("[CoopNet] item box open log failed: " + e.Message); }
@@ -1683,16 +1684,33 @@ public class CoopNet {
                       ?? tdb.FindType("System.Collections.Generic.List`1<app.ropeway.gamemastering.InventoryManager.StockItem>");
             if (listTd == null) { Toast("Trade box: list type not found (open a real item box once, then try again)"); API.LogInfo("[CoopNet] trade box: no list type"); return; }
             steps.Add("list type " + listTd.FullName);
-            var list = listTd.CreateInstance(0).Globalize();
-            try { listTd.FindMethod(".ctor")?.Invoke(list, new object[0]); steps.Add("list ctor"); } catch (Exception e) { steps.Add("list ctor failed: " + e.Message); }
             var elTd = tdb.FindType("app.ropeway.gamemastering.InventoryManager.StockItem");
+            if (elTd == null) throw new Exception("StockItem type not found");
             s_tradeBoxItems.Clear();
             for (int i = 0; i < TradeBoxSlots; i++) {
-                var el = elTd.CreateInstance(0).Globalize();
-                try { elTd.FindMethod(".ctor")?.Invoke(el, new object[0]); } catch { }
+                var el = NewObject(elTd, out string how) ?? throw new Exception("couldn't create a StockItem");
+                if (i == 0) steps.Add("slot made by " + how);
                 el.As<app.ropeway.gamemastering.InventoryManager.StockItem>().setBlank();
-                list.Call("Add", new object[] { el });
                 s_tradeBoxItems.Add(el);
+            }
+            var list = NewObject(listTd, out string listHow);
+            if (list != null) {
+                steps.Add("list made by " + listHow);
+                foreach (var el in s_tradeBoxItems) list.Call("Add", new object[] { el });
+            } else if (s_realBoxList != null) {
+                // copy the real box's list object, then give the copy its own storage
+                list = (s_realBoxList.Call("MemberwiseClone", new object[0]) as IObject as ManagedObject)?.Globalize();
+                if (list == null) throw new Exception("couldn't copy the real box list");
+                var arr = elTd.CreateManagedArray((uint)TradeBoxSlots).Globalize();
+                for (int i = 0; i < TradeBoxSlots; i++) arr.Call("SetValue", new object[] { s_tradeBoxItems[i], i });
+                listTd.FindField("_items")?.SetDataBoxed(list.GetAddress(), arr, false);
+                listTd.FindField("_size")?.SetDataBoxed(list.GetAddress(), TradeBoxSlots, false);
+                steps.Add("list copied from the real item box");
+            } else {
+                list = elTd.CreateManagedArray((uint)TradeBoxSlots)?.Globalize();
+                if (list == null) throw new Exception("no way to make a list (open a real item box once, then try again)");
+                for (int i = 0; i < TradeBoxSlots; i++) list.Call("SetValue", new object[] { s_tradeBoxItems[i], i });
+                steps.Add("using a plain array");
             }
             object n = list.Call("get_Count", new object[0]);
             steps.Add($"{n} blank slots");
@@ -1709,6 +1727,33 @@ public class CoopNet {
         }
         s_tradeBoxStatus = string.Join(", ", steps);
         API.LogInfo("[CoopNet] trade box: " + s_tradeBoxStatus);
+    }
+
+    static ManagedObject s_realBoxList;
+
+    // Make a game object of this type with its constructor run: CreateInstance first, else the
+    // game's own System.Activator.CreateInstance(Type).
+    static ManagedObject NewObject(TypeDefinition td, out string how) {
+        how = "?";
+        try {
+            var o = td.CreateInstance(0);
+            if (o != null) {
+                o = o.Globalize();
+                try { foreach (var m in td.GetMethods()) if (m.Name == ".ctor" && m.GetParameters().Count == 0) { m.Invoke(o, new object[0]); break; } } catch { }
+                how = "CreateInstance"; return o;
+            }
+        } catch (Exception e) { API.LogInfo($"[CoopNet] CreateInstance {td.FullName}: {e.Message}"); }
+        try {
+            var act = TDB.Get().FindType("System.Activator");
+            foreach (var m in act.GetMethods()) {
+                if (m.Name != "CreateInstance") continue;
+                var ps = m.GetParameters();
+                if (ps.Count != 1 || !ps[0].Type.FullName.Contains("System.Type")) continue;
+                var r = m.InvokeBoxed(typeof(object), null, new object[] { td.GetRuntimeType() });
+                if (r is IObject io) { how = "Activator"; return (io as ManagedObject)?.Globalize() ?? io.As<ManagedObject>(); }
+            }
+        } catch (Exception e) { API.LogInfo($"[CoopNet] Activator {td.FullName}: {e.Message}"); }
+        return null;
     }
 
     static void UpdateTradeBox(long now) {
@@ -1788,6 +1833,20 @@ public class CoopNet {
         return PreHookResult.Continue;
     }
     static volatile string s_menuPauseLog;
+
+    // The inventory and map draw a still picture of the screen taken when they opened
+    // (CameraSystem.captureToTexture). With the world still running, re-take that picture every frame
+    // while one of those menus is open, so you see the live world behind it. Experimental, menu toggle;
+    // it switches itself off if the call fails.
+    static bool s_liveMenuBackground = true;
+    static int s_liveCaptureErrors;
+    [Callback(typeof(LateUpdateBehavior), CallbackType.Post)]
+    public static void OnLiveMenuBackground() {
+        if (!s_liveMenuBackground || s_unloaded) return;
+        if (s_skippedOpen[2] + s_skippedOpen[3] + s_skippedOpen[4] <= 0) return;
+        try { API.GetManagedSingletonT<app.ropeway.camera.CameraSystem>()?.captureToTexture(); }
+        catch (Exception e) { if (++s_liveCaptureErrors > 5) { s_liveMenuBackground = false; API.LogInfo("[CoopNet] live menu background off: " + e.Message); } }
+    }
 
     // ---------------- downed and revive ----------------
     // While a partner is connected, damage that would kill you leaves you on 1 HP and "downed":
@@ -2359,6 +2418,7 @@ public class CoopNet {
         ImGui.Checkbox("Go down instead of dying while P2 is connected", ref s_downedEnabled);
         ImGui.Checkbox("Saves: only the host saves (guest autosaves with them)", ref s_hostOnlySaves);
         ImGui.Checkbox($"Menus don't pause the world while P2 is connected ({s_menuPausesSkipped} skipped)", ref s_noMenuPause);
+        ImGui.Checkbox("Live world behind the inventory and map (instead of a still picture)", ref s_liveMenuBackground);
         ImGui.Checkbox("After a load, the guest joins the host if far away", ref s_joinHostAfterLoad);
         ImGui.SliderFloat("Bleed-out time (s)", ref s_bleedOutSec, 15f, 180f, "%.0f");
         ImGui.Text($"Me: {(s_out ? "OUT" : s_downed ? "DOWN" : "up")}   P2: {(s_partnerOut ? "OUT" : s_partnerDowned ? "DOWN" : "up")}   downs {s_downCount}, revives {s_reviveCount}   (hp hooks on: {(s_myHpAddr != 0 ? "yes" : "no")})");
