@@ -683,6 +683,7 @@ public class CoopNet {
         DrawCharacterUI();
         DrawWorldUI();
         DrawFlagUI();
+        DrawTestToolsUI();
         DrawItemsUI();
         ImGui.Separator();
         ImGui.Checkbox("Show P2 marker", ref s_showMarker);
@@ -1984,6 +1985,67 @@ public class CoopNet {
         ImGui.TreePop();
     }
 
+    // ---------------- test tools (debug) ----------------
+    // For solo testing where nothing is lying around: put items in the inventory or item box,
+    // drop a pickup in front of me, or pretend P2 picked something up.
+    static bool s_showTestTools;
+    static int s_testItemId = 0, s_testCount = 10;
+    static volatile int s_testAction; // 1 inventory, 2 box, 3 spawn, 4 shells, 5 P2 holds
+    static string s_testStatus = "";
+
+    static void RunTestAction() {
+        int act = s_testAction; s_testAction = 0;
+        try {
+            switch (act) {
+                case 1: { int got = AddItem(s_testItemId, s_testCount); s_testStatus = $"Added {got} x {DescribeItem(s_testItemId, 0)} to inventory"; break; }
+                case 2: s_testStatus = PutInItemBox(s_testItemId, s_testCount) ? $"Put {DescribeItem(s_testItemId, 0)} x{s_testCount} in the item box" : "Item box add failed (see log)"; break;
+                case 3: s_testStatus = SpawnPickup(s_testItemId, s_testCount); break;
+                case 4: { int shells = BulletItemForWeapon(11); s_testStatus = shells == 0 ? "Couldn't find the shotgun shell item" : SpawnPickup(shells, 5); break; }
+                case 5: NotePartnerKey(s_testItemId, 1); s_testStatus = $"P2 now 'holds' {DescribeItem(s_testItemId, 0)} (for the disconnect test)"; break;
+            }
+        } catch (Exception e) { s_testStatus = "Test action failed: " + e.Message; }
+        API.LogInfo("[CoopNet] test: " + s_testStatus);
+    }
+
+    // Re-use an empty item spot from the scene: give it a new item and move it in front of me.
+    static string SpawnPickup(int item, int count) {
+        s_itemPosType ??= app.ropeway.item.ItemPositions.REFType.GetRuntimeType().As<_System.Type>();
+        var found = via.SceneManager.CurrentScene.findComponents(s_itemPosType);
+        app.ropeway.item.ItemPositions spot = null;
+        foreach (var c in found) {
+            if (c == null) continue;
+            var ip = (c as IObject).As<app.ropeway.item.ItemPositions>();
+            if (!ip.hasChild()) { spot = ip; break; }
+        }
+        if (spot == null) return "No empty item spot in this area to re-use";
+        var go = (spot as IObject).As<via.Component>().GameObject;
+        float fx = MathF.Sin(s_localYaw), fz = MathF.Cos(s_localYaw);
+        go.Transform.Position = Vec(s_localX + fx, s_localY + 0.05f, s_localZ + fz);
+        spot.InitializeWeaponId = (app.ropeway.EquipmentDefine.WeaponType)0;
+        spot.InitializeItemId = (app.ropeway.gamemastering.Item.ID)item;
+        spot.InitializeCount = count;
+        spot.createInitializeItem();
+        s_lastWorldFull = 0; s_lastPickupFullScan = 0; // let the trackers see it straight away
+        return spot.hasChild() ? $"Dropped {DescribeItem(item, 0)} x{count} in front of you" : $"Spot moved, but the game didn't create {DescribeItem(item, 0)} (see log)";
+    }
+
+    static void DrawTestToolsUI() {
+        ImGui.Checkbox("Show test tools (debug)", ref s_showTestTools);
+        if (!s_showTestTools) return;
+        ImGui.Indent();
+        ImGui.InputInt("Item id", ref s_testItemId);
+        ImGui.SameLine(); ImGui.Text(s_testItemId > 0 ? $"= {DescribeItem(s_testItemId, 0)}{(s_testItemId >= FirstKeyItemId ? " (key item range)" : "")}" : "");
+        ImGui.InputInt("Count", ref s_testCount);
+        if (ImGui.Button("Add to inventory")) s_testAction = 1;
+        ImGui.SameLine(); if (ImGui.Button("Add to item box")) s_testAction = 2;
+        ImGui.SameLine(); if (ImGui.Button("Drop in front of me")) s_testAction = 3;
+        if (ImGui.Button("Drop a box of shotgun shells in front of me")) s_testAction = 4;
+        if (ImGui.Button("Pretend P2 picked up this item (key item test)")) s_testAction = 5;
+        ImGui.TextWrapped("Ids: 1-39 are ammo-type items, 40-66 healing and crafting, 67 and up key items (names show as the game's internal codes until added).");
+        if (s_testStatus.Length > 0) ImGui.TextWrapped(s_testStatus);
+        ImGui.Unindent();
+    }
+
     static void DrawCharacterUI() {
         if (!ImGui.TreeNode("Characters (step 6)")) return;
         int scen = ScenarioCharacter();
@@ -2004,5 +2066,6 @@ public class CoopNet {
         ScanPickups(now);
         ScanWorldItems(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
+        if (s_testAction != 0) RunTestAction();
     }
 }

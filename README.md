@@ -138,3 +138,10 @@ Solo test with FakePeer (use a save you don't mind changing):
 1. Connect FakePeer and play a little past an event. FakePeer prints each flag and saves it to `flags.txt`.
 2. Load an earlier save, connect again, and press `p` in FakePeer to play the flags back. The game should
    act as if the partner tripped those triggers. `c` clears the file.
+
+## Test tools (debug)
+
+Co-op Net > "Show test tools" (off by default): put any item id into your inventory or item box, drop a
+pickup in front of you (re-uses an empty item spot from the area), drop a box of shotgun shells, or pretend
+P2 picked up an item (for the key item disconnect test). No teleport yet: the game's room coordinates
+aren't mapped.
