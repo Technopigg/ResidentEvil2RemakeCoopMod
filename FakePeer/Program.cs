@@ -29,7 +29,7 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 7; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 8; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7;
     const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7;
     static uint nextEventId = 1;
@@ -213,7 +213,7 @@ static class FakePeer {
             }
             case EvKeysBoxed: {
                 int n = r.ReadInt32();
-                for (int i = 0; i < n; i++) { int id = r.ReadInt32(); int c = r.ReadInt32(); Console.WriteLine($"Game boxed our key item {id} x{c} while we were away; we'd drop our copy now"); }
+                for (int i = 0; i < n; i++) { int id = r.ReadInt32(); int c = r.ReadInt32(); Console.WriteLine($"Game handed back our key item {id} x{c} (it kept it safe while we were away)"); }
                 break;
             }
         }
