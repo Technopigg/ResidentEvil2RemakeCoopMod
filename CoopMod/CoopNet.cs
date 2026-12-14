@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 13; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation
+    const int ProtocolVersion = 14; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -688,6 +688,7 @@ public class CoopNet {
         DrawFlagUI();
         DrawEnemyUI();
         DrawCutsceneUI();
+        DrawDownedUI();
         DrawTestToolsUI();
         DrawItemsUI();
         ImGui.Separator();
@@ -952,7 +953,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1044,6 +1045,7 @@ public class CoopNet {
         List<string> lines = new();
         long now = s_clock.ElapsedMilliseconds;
         lock (s_toastLock) { s_toasts.RemoveAll(t => t.until < now); foreach (var t in s_toasts) lines.Add(t.text); }
+        DrawDownedOverlay(lines);
         if (s_cutscenePrompt) lines.Add($"P2 is in a cutscene ({s_partnerCutsceneName}).  F7: join them   F8: stay here");
         else { var offer = GiftOfferLine(); if (offer != null) lines.Add(offer); }
         if (lines.Count == 0 || !s_showToasts) return;
@@ -1297,6 +1299,14 @@ public class CoopNet {
             case EvNotice:
                 Toast(r.ReadString());
                 break;
+            case EvDowned: {
+                byte state = r.ReadByte(); // 0 up again, 1 downed, 2 bled out
+                PartnerDownedChanged(state);
+                break;
+            }
+            case EvRevive:
+                RevivedByPartner();
+                break;
             case EvPickupTaken: {
                 uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
                 PartnerTookPickup(key, item, wt);
@@ -1448,6 +1458,8 @@ public class CoopNet {
         float dx = s_smX - s_localX, dy = s_smY - s_localY, dz = s_smZ - s_localZ;
         float d = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
         float range = s_giveRange > 0f ? s_giveRange : 3f;
+        s_reviveDist = d;
+        if (s_partnerDowned) range = MathF.Max(range, ReviveRange);
         if (d > range) { if (s_tradeOpen) { s_tradeOpen = false; Toast("Walked away, trade closed"); } return; }
         try {
             var cam = via.SceneManager.MainView?.PrimaryCamera;
@@ -1483,6 +1495,7 @@ public class CoopNet {
         bool left = Pressed(0x25, ref s_kLeft, focused), right = Pressed(0x27, ref s_kRight, focused);
         bool back = Pressed(0x08, ref s_kBack, focused);
         if (e || enter || up || down || back) s_padUsed = false;
+        if (s_partnerDowned) { s_tradeOpen = false; UpdateReviveHold(focused, (pad & PadA) != 0); return; }
         if (!s_tradeOpen) {
             if (s_tradePrompt && (e || (padHit & PadA) != 0)) { s_tradeOpen = true; s_tradeSel = 0; }
             return;
@@ -1514,6 +1527,18 @@ public class CoopNet {
         uint bg = ImGui.GetColorU32(new System.Numerics.Vector4(0f, 0f, 0f, 0.7f));
         uint sel = ImGui.GetColorU32(new System.Numerics.Vector4(0.85f, 0.65f, 0.2f, 0.85f));
         string key = s_padUsed ? "A" : "E";
+        if (s_partnerDowned) {
+            if (!s_tradePrompt || s_reviveDist > ReviveRange) return;
+            var rp = new System.Numerics.Vector2((s_tradeNdcX + 1f) * 0.5f * size.X, (1f - s_tradeNdcY) * 0.5f * size.Y);
+            dl.AddCircleFilled(rp, 15f, bg);
+            dl.AddCircle(rp, 15f, white, 0, 2f);
+            dl.AddText(new System.Numerics.Vector2(rp.X - 4f, rp.Y - 7f), white, key);
+            dl.AddRectFilled(new System.Numerics.Vector2(rp.X + 20f, rp.Y - 11f), new System.Numerics.Vector2(rp.X + 130f, rp.Y + 11f), bg);
+            if (s_reviveProgress > 0f)
+                dl.AddRectFilled(new System.Numerics.Vector2(rp.X + 20f, rp.Y + 8f), new System.Numerics.Vector2(rp.X + 20f + 110f * s_reviveProgress, rp.Y + 11f), sel);
+            dl.AddText(new System.Numerics.Vector2(rp.X + 28f, rp.Y - 7f), white, "Hold: Revive");
+            return;
+        }
         if (!s_tradeOpen) {
             // look-alike of the game's interact prompt: a key in a ring, then the action
             var p = new System.Numerics.Vector2((s_tradeNdcX + 1f) * 0.5f * size.X, (1f - s_tradeNdcY) * 0.5f * size.Y);
@@ -1540,6 +1565,184 @@ public class CoopNet {
         string help = s_padUsed ? "D-pad: choose / amount    A: do it    B: close" : "Arrows: choose / amount    Enter: do it    Backspace or E: close";
         dl.AddText(new System.Numerics.Vector2(x + 12f, y + h - 24f), dim, help);
     }
+
+    // ---------------- downed and revive ----------------
+    // While a partner is connected, damage that would kill you leaves you on 1 HP and "downed":
+    // you can't move, enemies leave you for your partner, and a bleed-out timer runs. Your partner
+    // walks up, looks at you and holds E (A on a pad) for 3 s to pick you back up. If the timer runs
+    // out, or both of you are down, the hit lands for real and the game's own death and game over play.
+    // How: the player's lethal damage is clamped in pre-hooks on HitPointController.checkDead /
+    // addDamage and SurvivorCondition.addDamageHitPoint (so the game never decides "dead").
+    static bool s_downedEnabled = true, s_downed, s_partnerDowned, s_allowDeath;
+    static float s_bleedOutSec = 60f;
+    const float ReviveRange = 2f, ReviveHoldSec = 3f;
+    static long s_downedUntil, s_downedSince;
+    static float s_downX, s_downY, s_downZ;
+    static ulong s_myHpAddr, s_myConditionAddr;
+    static app.ropeway.survivor.SurvivorCondition s_myCondition;
+    static long s_lastHpLookup;
+    static volatile int s_pendingDown; // set by hooks, handled on the next update
+    static float s_reviveProgress, s_reviveDist = float.MaxValue;
+    static long s_reviveLast;
+    static int s_downCount, s_reviveCount;
+    static _System.Type s_conditionType;
+
+    static void FindMyHitPoints(long now) {
+        if (now - s_lastHpLookup < 1000) return;
+        s_lastHpLookup = now;
+        try {
+            var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            if (player == null) { s_myHpAddr = s_myConditionAddr = 0; s_myCondition = null; return; }
+            s_conditionType ??= app.ropeway.survivor.SurvivorCondition.REFType.GetRuntimeType().As<_System.Type>();
+            var c = player.getComponent(s_conditionType);
+            if (c == null) return;
+            s_myCondition = (c as IObject).As<app.ropeway.survivor.SurvivorCondition>();
+            s_myConditionAddr = (c as IObject).GetAddress();
+            var hp = s_myCondition.HitPointController;
+            s_myHpAddr = hp != null ? (hp as IObject).GetAddress() : 0;
+        } catch { }
+    }
+
+    static bool DownedActive() => s_downedEnabled && !s_allowDeath && s_role != Role.None && s_remoteHasPlayer && !s_partnerDowned;
+
+    // Lower a lethal hit to leave 1 HP. Returns true when it clamped.
+    static bool ClampLethal(Span<ulong> args, int index) {
+        if (s_myCondition == null || args.Length <= index) return false;
+        int hp; try { hp = s_myCondition.CurrentHitPoint; } catch { return false; }
+        int dmg = (int)(uint)args[index];
+        if (s_downed) { args[index] = 0; return true; } // already down: no more damage
+        if (dmg < hp) return false;
+        args[index] = (ulong)(uint)Math.Max(0, hp - 1);
+        s_pendingDown = 1;
+        return true;
+    }
+
+    [MethodHook(typeof(app.ropeway.HitPointController), nameof(app.ropeway.HitPointController.checkDead), MethodHookType.Pre, false)]
+    static PreHookResult OnCheckDead(Span<ulong> args) {
+        try { if (!s_unloaded && args.Length > 2 && args[1] == s_myHpAddr && s_myHpAddr != 0 && DownedActive()) ClampLethal(args, 2); } catch { }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.HitPointController), nameof(app.ropeway.HitPointController.addDamage), MethodHookType.Pre, false)]
+    static PreHookResult OnAddDamage(Span<ulong> args) {
+        try { if (!s_unloaded && args.Length > 2 && args[1] == s_myHpAddr && s_myHpAddr != 0 && DownedActive()) ClampLethal(args, 2); } catch { }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.survivor.SurvivorCondition), nameof(app.ropeway.survivor.SurvivorCondition.addDamageHitPoint), MethodHookType.Pre, false)]
+    static PreHookResult OnSurvivorDamage(Span<ulong> args) {
+        try { if (!s_unloaded && args.Length > 2 && args[1] == s_myConditionAddr && s_myConditionAddr != 0 && DownedActive()) ClampLethal(args, 2); } catch { }
+        return PreHookResult.Continue;
+    }
+
+    static void GoDown(string why) {
+        if (s_downed) return;
+        var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+        if (player == null) return;
+        var p = player.Transform.Position;
+        s_downX = p.x; s_downY = p.y; s_downZ = p.z;
+        s_downed = true; s_downCount++;
+        long now = s_clock.ElapsedMilliseconds;
+        s_downedSince = now; s_downedUntil = now + (long)(s_bleedOutSec * 1000);
+        try { var h0 = s_myCondition?.HitPointController; if (h0 != null) h0.Invincible = true; } catch { }
+        SendEvent(EvDowned, w => w.Write((byte)1));
+        API.LogInfo($"[CoopNet] downed ({why}) at ({p.x:F1}, {p.y:F1}, {p.z:F1}), bleed-out in {s_bleedOutSec:F0} s");
+    }
+
+    static void GetUp(string why, bool tell) {
+        if (!s_downed) return;
+        s_downed = false;
+        try {
+            var hp = s_myCondition?.HitPointController;
+            if (hp != null) {
+                int target = Math.Max(1, hp.DefaultHitPoint / 3);
+                if (hp.CurrentHitPoint < target) s_myCondition.recoveryHitPoint(target - hp.CurrentHitPoint);
+                hp.Invincible = false;
+            }
+        } catch { }
+        if (tell) SendEvent(EvDowned, w => w.Write((byte)0));
+        API.LogInfo($"[CoopNet] back up ({why})");
+    }
+
+    static void BleedOut(string why) {
+        s_downed = false;
+        SendEvent(EvDowned, w => w.Write((byte)2));
+        Toast(why);
+        s_allowDeath = true;
+        try {
+            var hp = s_myCondition?.HitPointController;
+            if (hp != null) { hp.Invincible = false; s_myCondition.addDamageHitPoint(hp.CurrentHitPoint + 1000); }
+        } catch (Exception e) { API.LogInfo("[CoopNet] bleed-out damage failed: " + e.Message); }
+        s_allowDeath = false;
+    }
+
+    static void UpdateDowned(long now) {
+        FindMyHitPoints(now);
+        if (s_pendingDown != 0) { s_pendingDown = 0; GoDown("lethal hit"); }
+        if (!s_downed) return;
+        if (s_role == Role.None || !s_remoteHasPlayer) { GetUp("partner gone", false); return; }
+        if (s_partnerDowned) { BleedOut("You're both down"); return; }
+        if (now > s_downedUntil) { BleedOut("Bled out"); return; }
+        try { // hold still where you fell
+            var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            var t = player?.Transform;
+            if (t != null) {
+                var p = t.Position;
+                if ((p.x - s_downX) * (p.x - s_downX) + (p.z - s_downZ) * (p.z - s_downZ) > 0.01f) t.Position = Vec(s_downX, s_downY, s_downZ);
+            }
+        } catch { }
+    }
+
+    static void PartnerDownedChanged(byte state) {
+        bool was = s_partnerDowned;
+        s_partnerDowned = state == 1;
+        s_reviveProgress = 0f;
+        if (state == 1 && !was) Toast("P2 is down! Get to them and hold E (A) to revive");
+        else if (state == 0 && was) Toast("P2 is back up");
+        else if (state == 2) Toast("P2 didn't make it");
+        if (state == 1 && s_downed) BleedOut("You're both down");
+    }
+
+    static void RevivedByPartner() {
+        if (!s_downed) return;
+        s_reviveCount++;
+        GetUp("revived by P2", true);
+        Toast("P2 picked you up");
+    }
+
+    static void UpdateReviveHold(bool focused, bool padA) {
+        long now = s_clock.ElapsedMilliseconds;
+        float dt = s_reviveLast == 0 ? 0f : MathF.Min(0.1f, (now - s_reviveLast) / 1000f);
+        s_reviveLast = now;
+        bool holding = focused && ((GetAsyncKeyState(0x45) & 0x8000) != 0 || padA) && s_tradePrompt && s_reviveDist <= ReviveRange && !s_downed;
+        if (!holding) { s_reviveProgress = 0f; return; }
+        s_reviveProgress += dt / ReviveHoldSec;
+        if (s_reviveProgress >= 1f) {
+            s_reviveProgress = 0f;
+            s_partnerDowned = false;
+            s_reviveCount++;
+            SendEvent(EvRevive, w => { });
+            Toast("You picked P2 up");
+        }
+    }
+
+    static void DrawDownedOverlay(List<string> lines) {
+        if (!s_downed) return;
+        long left = Math.Max(0, (s_downedUntil - s_clock.ElapsedMilliseconds) / 1000);
+        lines.Add($"YOU'RE DOWN.  P2 can pick you up: {left} s");
+    }
+
+    static void DrawDownedUI() {
+        if (!ImGui.TreeNode("Downed and revive")) return;
+        ImGui.Checkbox("Go down instead of dying while P2 is connected", ref s_downedEnabled);
+        ImGui.SliderFloat("Bleed-out time (s)", ref s_bleedOutSec, 15f, 180f, "%.0f");
+        ImGui.Text($"Me: {(s_downed ? "DOWN" : "up")}   P2: {(s_partnerDowned ? "DOWN" : "up")}   downs {s_downCount}, revives {s_reviveCount}   (hp hooks on: {(s_myHpAddr != 0 ? "yes" : "no")})");
+        if (ImGui.Button("Test: go down now")) s_pendingDown = 1;
+        ImGui.SameLine();
+        if (ImGui.Button("Test: get up")) s_testGetUp = true;
+        ImGui.TreePop();
+    }
+    static volatile bool s_testGetUp;
 
     // ---------------- menu ----------------
     static void DrawItemsUI() {
@@ -2457,6 +2660,8 @@ public class CoopNet {
 
     static bool IOwn(float ex, float ez) {
         if (!s_remoteHasPlayer) return true;
+        if (s_downed && !s_partnerDowned) return false; // a downed player isn't a target; the partner's game runs the fight
+        if (s_partnerDowned && !s_downed) return true;
         float dm = (ex - s_localX) * (ex - s_localX) + (ez - s_localZ) * (ez - s_localZ);
         float dp = (ex - s_remoteX) * (ex - s_remoteX) + (ez - s_remoteZ) * (ez - s_remoteZ);
         return dm < dp || (dm == dp && s_role == Role.Host);
@@ -2889,6 +3094,8 @@ public class CoopNet {
         ScanWorldItems(now);
         UpdateEnemies(now);
         UpdateCutscenes(now);
+        if (s_testGetUp) { s_testGetUp = false; GetUp("test button", true); }
+        UpdateDowned(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
         if (s_testAction != 0) RunTestAction();
         if (s_replayFlagIndex >= 0) ReplayFlagAsPartner();

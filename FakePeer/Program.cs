@@ -36,9 +36,9 @@ using System.Security.Cryptography;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 13; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 14; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
     static int gameBullet;
@@ -77,6 +77,7 @@ static class FakePeer {
         Console.WriteLine($"{what}: enemy {best.id.ToString().Substring(0, 8)} {MathF.Sqrt(bestD):F1} m from you, hp {best.hp} -> {hp}{(moveBy != 0 ? $", moved {moveBy} m" : "")}");
     }
     // t: keep telling the game we own this enemy (as a real partner does 5x a second while nearer it)
+    static bool fakeDowned;
     static Guid chaseId, mimicId; static int chaseTick;
     // y: the claimed enemy copies the animation of another enemy, standing in for "what P2's copy is doing"
     static void ToggleMimic() {
@@ -246,6 +247,9 @@ static class FakePeer {
                         case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
                         case 't': ToggleChase(); break;
                         case 'y': ToggleMimic(); break;
+                        case 'd': fakeDowned = !fakeDowned; { byte st = (byte)(fakeDowned ? 1 : 0); SendEvent(p2, EvDowned, w => w.Write(st)); }
+                                  Console.WriteLine(fakeDowned ? "FakePeer is down: walk up to Claire, look at her and hold E (or A) for 3 s" : "FakePeer got up on its own"); break;
+                        case 'l': SendEvent(p2, EvRevive, w => { }); Console.WriteLine("Picked the game's player up"); break;
                         case 'u': SendEnemyChange(p2, "Halved under a different id", hp => hp / 2, 0, newId: true); break;
                         case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
@@ -293,6 +297,7 @@ FakePeer debug commands (click this window, then press a key):
              n  move it 3 m (as if P2 owned it and it walked)
              t  claim the enemy nearest you, like a real P2 who is nearer it (press again to let go)
              y  the claimed enemy copies another zombie's animation (tests grab/attack sync)
+  Downed     d  FakePeer goes down (press again to get up)     l  pick the game's player back up
              u  halve its health using a different id (tests pairing of mid-game spawns)
   Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
              b  end it
@@ -306,6 +311,15 @@ FakePeer debug commands (click this window, then press a key):
         byte ev = r.ReadByte();
         switch (ev) {
             case EvNotice: Console.WriteLine("Game says: " + r.ReadString()); break;
+            case EvDowned: {
+                byte st = r.ReadByte();
+                Console.WriteLine(st == 1 ? "The game's player is DOWN (press l to pick them up)" : st == 0 ? "The game's player is back up" : "The game's player bled out");
+                break;
+            }
+            case EvRevive:
+                fakeDowned = false;
+                Console.WriteLine("The game picked FakePeer back up");
+                break;
             case EvItemGift: {
                 byte kind = r.ReadByte(); int id = r.ReadInt32(); int n = r.ReadInt32(); int bullet = r.ReadInt32(); string name = r.ReadString();
                 Console.WriteLine($"Game gave us {(kind == 1 ? "weapon" : "item")} {name} (id {id}) x{n}");
