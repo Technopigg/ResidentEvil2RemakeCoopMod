@@ -2775,8 +2775,10 @@ public class CoopNet {
                     if (!map.ContainsKey(item)) continue;
                     uint key = PickupKey(ip);
                     alive.Add(key);
-                    if (!s_pickups.ContainsKey(key))
-                        s_pickups[key] = new Pickup { Ip = ip, Item = item, Partner = GoesToPartner(key), HadChild = ip.hasChild() };
+                    if (!s_pickups.ContainsKey(key) && !BadSpot(key)) {
+                        bool hc; try { hc = ip.hasChild(); } catch { MarkBadSpot(key); continue; }
+                        s_pickups[key] = new Pickup { Ip = ip, Item = item, Partner = GoesToPartner(key), HadChild = hc };
+                    }
                 }
                 foreach (var k in new List<uint>(s_pickups.Keys)) if (!alive.Contains(k)) s_pickups.Remove(k);
                 s_pickupsPartner = 0; s_pickupsLead = 0;
@@ -2790,7 +2792,7 @@ public class CoopNet {
                 var pk = kvp.Value;
                 bool has;
                 // a spot from an area that unloaded throws on every call (90,000 errors in one log), so drop it
-                try { has = pk.Ip.hasChild(); } catch { deadSpots.Add(kvp.Key); continue; }
+                try { has = pk.Ip.hasChild(); } catch { deadSpots.Add(kvp.Key); MarkBadSpot(kvp.Key); continue; }
                 if (pk.HadChild && !has) {
                     API.LogInfo($"[CoopNet] pickup taken: {(app.ropeway.gamemastering.Item.ID)pk.Item} ({(pk.Partner ? "partner's" : "lead's")})");
                     if (pk.Partner) gone.Add(pk.Item);
@@ -2865,8 +2867,11 @@ public class CoopNet {
                     var ip = (c as IObject).As<app.ropeway.item.ItemPositions>();
                     uint key = PickupKey(ip);
                     alive.Add(key);
-                    if (!s_world.ContainsKey(key))
-                        s_world[key] = new WorldItem { Ip = ip, Item = (int)ip.InitializeItemId, Weapon = (int)ip.InitializeWeaponId, HadChild = ip.hasChild() };
+                    if (!s_world.ContainsKey(key)) {
+                        if (BadSpot(key)) continue;
+                        bool hc; try { hc = ip.hasChild(); } catch { MarkBadSpot(key); continue; }
+                        s_world[key] = new WorldItem { Ip = ip, Item = (int)ip.InitializeItemId, Weapon = (int)ip.InitializeWeaponId, HadChild = hc };
+                    }
                     if (s_takenByPartner.Contains(key) && s_world[key].HadChild) RemoveForPartner(key, s_world[key]);
                 }
                 foreach (var k in new List<uint>(s_world.Keys)) if (!alive.Contains(k)) s_world.Remove(k);
@@ -2876,7 +2881,7 @@ public class CoopNet {
             var deadWorld = new List<uint>();
             foreach (var kv in s_world) {
                 bool has;
-                try { has = kv.Value.Ip.hasChild(); } catch { deadWorld.Add(kv.Key); continue; }
+                try { has = kv.Value.Ip.hasChild(); } catch { deadWorld.Add(kv.Key); MarkBadSpot(kv.Key); continue; }
                 if (kv.Value.HadChild && !has) {
                     if (s_removedForPartner.Remove(kv.Key)) { }               // my own removal for P2
                     else {
@@ -3274,7 +3279,7 @@ public class CoopNet {
         foreach (var c in found) {
             if (c == null) continue;
             var ip = (c as IObject).As<app.ropeway.item.ItemPositions>();
-            bool has = ip.hasChild();
+            bool has; try { has = ip.hasChild(); } catch { continue; }
             if (has && (int)ip.InitializeItemId == item && (int)ip.InitializeWeaponId <= 0) {
                 var p = (c as IObject).As<via.Component>().GameObject.Transform.Position;
                 float dx = p.x - s_localX, dz = p.z - s_localZ, d = dx * dx + dz * dz;
@@ -3367,7 +3372,7 @@ public class CoopNet {
     // Known gap: each game's zombies still pick their targets from that game's own player.
     static bool s_syncEnemies = true;
     struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp, Kind; public LayerState Anim; }
-    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; public ulong SensorAddr; public bool Puppet; }
+    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; public ulong SensorAddr; public bool Puppet, KilledByPartner; }
     static readonly Dictionary<Guid, LocalEnemy> s_enemies = new();
     static readonly object s_enemyInLock = new();
     static List<EnemyNet> s_enemyIn;
@@ -3531,7 +3536,7 @@ public class CoopNet {
                 le.PartnerOwnsUntil = e.Owned ? s_clock.ElapsedMilliseconds + 1500 : 0; // partner resends 5x a second
                 // puppet: an enemy P2 owns is driven by P2's game. Its AI is paused here and it plays
                 // whatever P2's copy plays (grabs, bites, stagger, death), so both screens match.
-                bool puppet = e.Owned && s_puppetEnemies && (e.Anim.Bank != 0 || e.Anim.Motion != 0);
+                bool puppet = e.Owned && s_puppetEnemies && (e.Anim.Bank != 0 || e.Anim.Motion != 0) && !le.KilledByPartner;
                 if (puppet) {
                     if (!le.Puppet) { try { le.Ctrl.ThinkEnable = false; } catch { } le.Puppet = true; s_puppetCount++; }
                     try {
@@ -3599,9 +3604,21 @@ public class CoopNet {
         return PreHookResult.Continue;
     }
 
+    // Item spots that throw on hasChild (their area isn't active). Skipped by the scans, retried once a minute.
+    static readonly HashSet<uint> s_badSpots = new();
+    static long s_badSpotsClearedAt;
+    static bool BadSpot(uint key) {
+        long now = s_clock.ElapsedMilliseconds;
+        if (now - s_badSpotsClearedAt > 60000) { s_badSpots.Clear(); s_badSpotsClearedAt = now; }
+        return s_badSpots.Contains(key);
+    }
+    static void MarkBadSpot(uint key) => s_badSpots.Add(key);
+
     static void KillEnemy(Guid id, LocalEnemy le, int hpNow) {
         var steps = new List<string>();
         int before = -1; try { before = le.Hp.CurrentHitPoint; } catch { }
+        if (le.Puppet) { ReleasePuppet(le); steps.Add("AI back on"); } // a paused AI can't play its own death
+        le.KilledByPartner = true;
         try {
             var di = app.Collision.HitController.DamageInfo.REFType.CreateInstance(0).As<app.Collision.HitController.DamageInfo>();
             if (s_hitTemplate != null) di.copy(s_hitTemplate.As<app.Collision.HitController.DamageInfo>()); else di.clear();
@@ -3622,7 +3639,11 @@ public class CoopNet {
                 if (hc != null) { hc.callbackDamageHit(di); steps.Add("HitController.callbackDamageHit"); }
                 int mid = -1; try { mid = le.Hp.CurrentHitPoint; } catch { }
                 steps.Add($"hp {before} -> {mid}");
-                if (hc == null || mid == before) { le.Ctrl.HitController_OnHitDamage(di); int m2 = -1; try { m2 = le.Hp.CurrentHitPoint; } catch { } steps.Add($"OnHitDamage: hp -> {m2}"); }
+                // In testing hp reached 0 this way but the zombie stood idle until one more real shot landed.
+                // That shot goes through EnemyController.HitController_OnHitDamage, so send this one there too.
+                le.Ctrl.HitController_OnHitDamage(di);
+                int m2 = -1; try { m2 = le.Hp.CurrentHitPoint; } catch { }
+                steps.Add($"OnHitDamage: hp -> {m2}");
             } finally { s_replayingHit = false; }
         } catch (Exception e) { steps.Add("fatal hit failed: " + e.Message); s_replayingHit = false; }
         int left = -1; try { left = le.Hp.CurrentHitPoint; } catch { }
