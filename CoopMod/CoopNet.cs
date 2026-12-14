@@ -1133,7 +1133,19 @@ public class CoopNet {
     // ---------------- gifts ----------------
     // Give from one of my slots. Items: 'count' of the stack. Weapons: the whole weapon with its loaded rounds.
     static volatile int s_giveSlotRequest = -1, s_giveCount;
+    // Hand-over range: giving items or ammo only works when the players are close (0 = no limit).
+    // Key items still get the disconnect safety net in World items, whatever the range.
+    static float s_giveRange = 3f;
+    static float PartnerDistance() {
+        if (!s_localHasPlayer || !s_remoteHasPlayer) return float.MaxValue;
+        float dx = s_remoteX - s_localX, dy = s_remoteY - s_localY, dz = s_remoteZ - s_localZ;
+        return MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    static bool InGiveRange(out float d) { d = PartnerDistance(); return s_giveRange <= 0f || d <= s_giveRange; }
+    static string TooFar(float d) => d == float.MaxValue ? "P2 isn't nearby" : $"P2 is too far away ({d:F1} m, hand-over range {s_giveRange:F0} m)";
+
     static void GiveFromSlot(int index, int count) {
+        if (!InGiveRange(out var dist)) { Toast(TooFar(dist)); return; }
         var inv = GetInventory();
         if (inv == null) return;
         var slot = inv.getSlot(index);
@@ -1171,6 +1183,7 @@ public class CoopNet {
     static bool s_autoShareAmmo = true;   // answer F5 requests automatically
     static void RequestAmmo() {
         if (s_localMainBullet == 0) { Toast("Equip a gun first"); return; }
+        if (!InGiveRange(out var dist)) { Toast(TooFar(dist)); return; }
         int bullet = s_localMainBullet;
         SendEvent(EvAmmoRequest, w => { w.Write(bullet); w.Write(AmmoAskAmount); });
         Toast("Asked P2 for ammo");
@@ -1180,6 +1193,11 @@ public class CoopNet {
         var inv = GetInventory();
         if (inv == null) return;
         if (bullet == 0) { Toast("P2 has no gun equipped"); return; }
+        if (!InGiveRange(out var dist)) {
+            if (fromRequest) { float dd = dist; SendEvent(EvNotice, w => w.Write("Too far away to hand over ammo" + (dd == float.MaxValue ? "" : $" ({dd:F1} m)"))); }
+            Toast(TooFar(dist));
+            return;
+        }
         int have = CountItem(inv, bullet);
         int give = Math.Min(want, Math.Max(have / 2, Math.Min(have, 1))); // up to half, at least 1 if I have any
         string name = ((app.ropeway.gamemastering.Item.ID)bullet).ToString();
@@ -1336,6 +1354,7 @@ public class CoopNet {
         if (!ImGui.TreeNode("Items and ammo (step 5)")) return;
         ImGui.Text("F5: ask P2 for ammo for your gun.  F6: send P2 ammo for their gun.");
         ImGui.Checkbox("Answer ammo requests automatically (up to half your stock)", ref s_autoShareAmmo);
+        ImGui.SliderFloat("Hand-over range (m, 0 = anywhere)", ref s_giveRange, 0f, 20f, "%.0f");
         ImGui.Checkbox("Show on-screen messages (turn off if the game crashes when one appears)", ref s_showToasts);
         int mode = (int)s_weaponReward;
         ImGui.Text("When P2 finds a gun, I get:");

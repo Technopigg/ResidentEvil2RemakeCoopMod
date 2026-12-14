@@ -113,6 +113,7 @@ The host plays the campaign's lead; joining ticks "I play the partner character"
 - While connected, every item spot in the loaded areas is tracked by its GUID (the same on both PCs).
 - When one player picks something up, the other player's copy disappears too. Key items (item ids 67
   and up) stay single: whoever picked it up holds it, and passes it over with Give when the other needs it.
+- Hand-over range: Give, F5 and F6 only work within 3 m of each other (slider in Items and ammo; 0 = anywhere).
 - Safety net: each side remembers which key items the partner holds. If the partner times out or
   disconnects, World items offers "Take copies of P2's key items" so nobody is stranded.
 - Known gap: door and lock state is not synced yet, so a door one player unlocks is still locked in the
