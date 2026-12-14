@@ -343,6 +343,7 @@ public class CoopNet {
             var pos = s_smValid ? Vec(s_smX, s_smY, s_smZ)
                                 : Vec(s_localX + 1.5f, s_localY, s_localZ); // beside me when nobody is connected
             s_ghost = prefab.instantiate(pos);
+            s_borrowedBanks = false;
             if (s_ghost != null) { s_ghost.Name = "CoopGhost"; s_spawned.Add(s_ghost); }
             s_ghostStatus = s_ghost != null ? $"Spawned: {s_prefabLabels[idx]}" : "instantiate returned null";
             API.LogInfo("[CoopNet] " + s_ghostStatus);
@@ -561,6 +562,7 @@ public class CoopNet {
     // Copy my player's dynamic motion banks onto the body, so a body built on another skeleton
     // (Claire's) can still play the motions the other player's game sends (Leon's bank 10000 etc).
     static volatile bool s_borrowBanksRequested;
+    static bool s_borrowedBanks; // once per spawned body
     static void BorrowBanks() {
         try {
             var mine = GetMotion(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
@@ -622,6 +624,7 @@ public class CoopNet {
             layer.Speed = want.Speed;
             applied++;
         }
+        if (missing > 0 && !s_borrowedBanks) { s_borrowedBanks = true; BorrowBanks(); return; } // automatic, once per body
         s_animStatus = $"Anim: {applied}/{n} layers synced" + (missing > 0 ? $", {missing} need bank {s_missingBank} which this body lacks" : "")
                      + $"  (body has {ghostLayers} layers)";
     }
