@@ -27,7 +27,9 @@ avoids that. Use one of these:
 1. Both install Tailscale from https://tailscale.com/download and sign in (each with your own account is fine).
 2. The host shares their PC with the friend: in the Tailscale admin console, open **Machines**, click
    the host PC's **...** menu, choose **Share**, and send the link to the friend. The friend accepts it.
-   (If you both sign in to the same account instead, you can skip sharing.)
+   (If you both sign in to the same account instead, you can skip sharing.) Guide:
+   https://tailscale.com/kb/1084/sharing. Sharing lets the friend connect to the host, which is the
+   direction this mod needs: the guest presses Join.
 3. The host's Tailscale IP starts with `100.` (Tailscale tray icon > the host PC > copy IP).
 
 ### ZeroTier
