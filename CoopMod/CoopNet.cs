@@ -1970,6 +1970,9 @@ public class CoopNet {
     [ThreadStatic] static bool s_applyingRemoteFlag;
     static readonly Dictionary<Guid, bool> s_flagsSent = new();
     static readonly List<string> s_flagLog = new();
+    static readonly List<(Guid g, bool v)> s_recentFlags = new(); // my own recent flag changes, newest last
+    static volatile int s_replayFlagIndex = -1;
+    static string s_flagTestStatus = "";
     static readonly object s_flagLogLock = new();
     static int s_flagsOut, s_flagsIn;
 
@@ -2004,6 +2007,7 @@ public class CoopNet {
             }
             s_flagsOut++;
             LogFlag($"me   {g} = {v}");
+            lock (s_flagLogLock) { s_recentFlags.Add((g, v)); if (s_recentFlags.Count > 8) s_recentFlags.RemoveAt(0); }
             SendEvent(EvFlag, w => { w.Write(g.ToByteArray()); w.Write(v); });
         } catch { }
         return PreHookResult.Continue;
@@ -2028,11 +2032,50 @@ public class CoopNet {
         lock (s_flagLogLock) { s_flagLog.Add(line); if (s_flagLog.Count > 8) s_flagLog.RemoveAt(0); }
     }
 
+    static bool? ReadFlag(Guid g) {
+        try {
+            var gm = API.GetManagedSingletonT<app.ropeway.gamemastering.GlobalUserDataManager>();
+            return gm?.isOnBoolFlag(_System.Guid.Parse(g.ToString()));
+        } catch { return null; }
+    }
+
+    // One-click test of the receiving side: undo one of my recent flags locally (without telling
+    // anyone), then run it through exactly the code a partner's flag goes through, and read it back.
+    static void ReplayFlagAsPartner() {
+        int i = s_replayFlagIndex; s_replayFlagIndex = -1;
+        (Guid g, bool v) f;
+        lock (s_flagLogLock) { if (i < 0 || i >= s_recentFlags.Count) return; f = s_recentFlags[i]; }
+        try {
+            var gm = API.GetManagedSingletonT<app.ropeway.gamemastering.GlobalUserDataManager>();
+            s_applyingRemoteFlag = true;
+            gm.setFlag(_System.Guid.Parse(f.g.ToString()), !f.v);
+        } catch (Exception e) { s_flagTestStatus = "Undo failed: " + e.Message; return; }
+        finally { s_applyingRemoteFlag = false; }
+        bool? undone = ReadFlag(f.g);
+        ApplyRemoteFlag(f.g, f.v);
+        bool? after = ReadFlag(f.g);
+        bool pass = after == f.v;
+        s_flagTestStatus = $"{(pass ? "PASS" : "FAIL")}: undone to {Show(undone)}, after P2's flag {Show(after)} (expected {f.v})";
+        API.LogInfo("[CoopNet] flag test " + s_flagTestStatus);
+        static string Show(bool? b) => b == null ? "?" : b.Value.ToString();
+    }
+
     static void DrawFlagUI() {
         if (!ImGui.TreeNode("Story triggers (step 8)")) return;
         ImGui.Checkbox("Sync story/trigger flags (enemy spawns, events) both ways", ref s_syncFlags);
         ImGui.Text(s_flagHookOk ? $"Hook OK.  Sent {s_flagsOut}, received {s_flagsIn}" : "Hook not installed (see log)");
         lock (s_flagLogLock) foreach (var l in s_flagLog) ImGui.Text(l);
+        ImGui.Separator();
+        ImGui.TextWrapped("Test: do anything that changes the story (open a door, pick up a key item, read a file). "
+                        + "Your flag shows below. Press Replay on it: the mod undoes it on your side, then applies it the way a partner's flag arrives, and reads it back.");
+        lock (s_flagLogLock) {
+            for (int i = s_recentFlags.Count - 1; i >= 0; i--) {
+                var (g, v) = s_recentFlags[i];
+                if (ImGui.Button($"Replay as P2##fl{i}")) s_replayFlagIndex = i;
+                ImGui.SameLine(); ImGui.Text($"{g.ToString().Substring(0, 8)}... = {v}");
+            }
+        }
+        if (s_flagTestStatus.Length > 0) ImGui.TextWrapped(s_flagTestStatus);
         ImGui.TreePop();
     }
 
@@ -2185,5 +2228,6 @@ public class CoopNet {
         ScanWorldItems(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
         if (s_testAction != 0) RunTestAction();
+        if (s_replayFlagIndex >= 0) ReplayFlagAsPartner();
     }
 }
