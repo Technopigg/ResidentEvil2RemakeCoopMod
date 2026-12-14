@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "FakePeer (join)": {
+      "commandName": "Project",
+      "commandLineArgs": ""
+    },
+    "FakePeer (host)": {
+      "commandName": "Project",
+      "commandLineArgs": "host"
+    }
+  }
+}
