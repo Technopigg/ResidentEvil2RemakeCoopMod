@@ -85,6 +85,12 @@ public class CoopNet {
     public static void Unload() {
         Stop();
         s_unloaded = true; // the flag hook may outlive a script reload; it checks this and does nothing
+        // Take this copy's hooks out, so a Rider rebuild (script reload) doesn't leave hooks pointing at
+        // unloaded code. Several reloads in one game run were followed by a crash (log 14:24).
+        try {
+            if (s_flagHook != null && s_flagDelegate != null)
+                typeof(MethodHook).GetMethod("remove_OnPreStart")?.Invoke(s_flagHook, new object[] { s_flagDelegate });
+        } catch (Exception e) { API.LogInfo("[CoopNet] flag unhook failed: " + e.Message); }
         DespawnGhost(); // a script reload would otherwise orphan the body
         foreach (var le in s_enemies.Values) if (le.Puppet) ReleasePuppet(le); // never leave zombies with their AI paused
         API.LogInfo("[CoopNet] unloaded");
@@ -2444,15 +2450,19 @@ public class CoopNet {
             }
             // which partner-marked pickups vanished since last look?
             var gone = new List<int>();
-            foreach (var pk in s_pickups.Values) {
+            var deadSpots = new List<uint>();
+            foreach (var kvp in s_pickups) {
+                var pk = kvp.Value;
                 bool has;
-                try { has = pk.Ip.hasChild(); } catch { continue; }
+                // a spot from an area that unloaded throws on every call (90,000 errors in one log), so drop it
+                try { has = pk.Ip.hasChild(); } catch { deadSpots.Add(kvp.Key); continue; }
                 if (pk.HadChild && !has) {
                     API.LogInfo($"[CoopNet] pickup taken: {(app.ropeway.gamemastering.Item.ID)pk.Item} ({(pk.Partner ? "partner's" : "lead's")})");
                     if (pk.Partner) gone.Add(pk.Item);
                 }
                 pk.HadChild = has;
             }
+            foreach (var k in deadSpots) s_pickups.Remove(k);
             foreach (var item in map.Keys) {
                 int count = CountItem(inv, item);
                 int last = s_ammoSeen.TryGetValue(item, out var l) ? l : count;
@@ -2528,9 +2538,10 @@ public class CoopNet {
                 int on = 0; foreach (var w in s_world.Values) if (w.HadChild) on++;
                 s_worldStatus = $"{on} items on the ground in loaded areas";
             }
+            var deadWorld = new List<uint>();
             foreach (var kv in s_world) {
                 bool has;
-                try { has = kv.Value.Ip.hasChild(); } catch { continue; }
+                try { has = kv.Value.Ip.hasChild(); } catch { deadWorld.Add(kv.Key); continue; }
                 if (kv.Value.HadChild && !has) {
                     if (s_removedForPartner.Remove(kv.Key)) { }               // my own removal for P2
                     else {
@@ -2542,6 +2553,7 @@ public class CoopNet {
                 }
                 kv.Value.HadChild = has;
             }
+            foreach (var k in deadWorld) s_world.Remove(k);
         } catch (Exception e) { s_worldStatus = "World scan failed: " + e.Message; }
     }
 
@@ -2776,6 +2788,7 @@ public class CoopNet {
     static readonly object s_flagLogLock = new();
     static int s_flagsOut, s_flagsIn;
 
+    static MethodHook.PreHookDelegate s_flagDelegate;
     static void InstallFlagHook() {
         try {
             foreach (var m in app.ropeway.gamemastering.GlobalUserDataManager.REFType.GetMethods()) {
@@ -2783,7 +2796,8 @@ public class CoopNet {
                 var ps = m.GetParameters();
                 if (ps.Count != 2 || !ps[0].Type.FullName.Contains("Guid")) continue;
                 s_flagHook = m.AddHook(false);
-                s_flagHook.AddPre(OnSetFlag);
+                s_flagDelegate = OnSetFlag;
+                s_flagHook.AddPre(s_flagDelegate);
                 s_flagHookOk = true;
                 API.LogInfo("[CoopNet] flag hook installed on setFlag(Guid, bool)");
                 return;
