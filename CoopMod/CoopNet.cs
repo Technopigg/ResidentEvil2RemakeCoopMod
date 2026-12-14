@@ -2233,13 +2233,16 @@ public class CoopNet {
     // Known gap: each game's zombies still pick their targets from that game's own player.
     static bool s_syncEnemies = true;
     struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp, Kind; }
-    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; }
+    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; public ulong SensorAddr; }
     static readonly Dictionary<Guid, LocalEnemy> s_enemies = new();
     static readonly object s_enemyInLock = new();
     static List<EnemyNet> s_enemyIn;
     static long s_lastEnemyScan, s_lastEnemySend;
     static int s_enemyDamageApplied, s_enemySnaps, s_enemyMatched, s_enemyPacketsIn;
-    static _System.Type s_enemyType, s_hateType;
+    static _System.Type s_enemyType, s_hateType, s_sensorType;
+    static readonly Dictionary<ulong, LocalEnemy> s_bySensor = new();
+    static readonly object s_sensorLock = new();
+    static int s_ghostSightings;
     static readonly Dictionary<Guid, Guid> s_enemyAlias = new(); // partner's id -> my id, for enemies spawned mid-game
     static bool s_enemiesTargetGhost = true;
     static int s_aliasMade, s_ghostTargets;
@@ -2266,12 +2269,21 @@ public class CoopNet {
                         var hc = c.GameObject.getComponent(s_hateType);
                         if (hc != null) hate = (hc as IObject).As<app.ropeway.EnemyHateController>();
                     } catch { }
-                    s_enemies[id] = new LocalEnemy { Ctrl = ec, Go = c.GameObject, Hp = ec.HitPoint, Kind = kind, Hate = hate };
+                    ulong sensorAddr = 0;
+                    try {
+                        s_sensorType ??= app.ropeway.enemy.sensor.EnemySensor.REFType.GetRuntimeType().As<_System.Type>();
+                        var sc = c.GameObject.getComponent(s_sensorType);
+                        if (sc != null) sensorAddr = (sc as IObject).GetAddress();
+                    } catch { }
+                    var nle = new LocalEnemy { Ctrl = ec, Go = c.GameObject, Hp = ec.HitPoint, Kind = kind, Hate = hate, SensorAddr = sensorAddr };
+                    s_enemies[id] = nle;
+                    if (sensorAddr != 0) lock (s_sensorLock) s_bySensor[sensorAddr] = nle;
                 }
             } catch { }
         }
         foreach (var k in new List<Guid>(s_enemies.Keys)) if (!alive.Contains(k)) s_enemies.Remove(k);
         foreach (var kv in new Dictionary<Guid, Guid>(s_enemyAlias)) if (!alive.Contains(kv.Value)) s_enemyAlias.Remove(kv.Key);
+        lock (s_sensorLock) { s_bySensor.Clear(); foreach (var le in s_enemies.Values) if (le.SensorAddr != 0) s_bySensor[le.SensorAddr] = le; }
     }
 
     static bool IOwn(float ex, float ez) {
@@ -2291,7 +2303,7 @@ public class CoopNet {
             if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
             CheckStuckKills(now);
             UpdateTargets(now);
-            s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}";
+            s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}, sightings of P2's body: {s_ghostSightings}";
         } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
     }
 
@@ -2367,7 +2379,7 @@ public class CoopNet {
                 // target: an enemy the partner owns (it's nearer them) hunts P2's body in my game,
                 // one I own hunts me. Hate list supports several targets; find/lose switch between them.
                 // (applied every frame in UpdateTargets; a packet only says who owns it, for the next 10 s)
-                le.PartnerOwnsUntil = e.Owned ? s_clock.ElapsedMilliseconds + 10000 : 0;
+                le.PartnerOwnsUntil = e.Owned ? s_clock.ElapsedMilliseconds + 1500 : 0; // partner resends 5x a second
                 // position: follow the owner
                 if (e.Owned && hp != null && hp.IsLive) {
                     var t = le.Go.Transform;
@@ -2432,12 +2444,13 @@ public class CoopNet {
             try {
                 if (le.Hp == null || !le.Hp.IsLive) continue;
                 bool partner = now < le.PartnerOwnsUntil;
-                if (partner) {
-                    if (!le.ChasingGhost) le.Hate.find(s_ghost, app.ropeway.enemy.HateTargetInfo.FindSourceType.Touch);
-                    le.Hate.addHate(s_ghost, 1000f);
+                // The switch itself: drop me, take P2's body. From then on the sight hook
+                // (OnEnemySight) keeps it honest: it only keeps chasing P2's body while it can see it.
+                if (partner && !le.ChasingGhost) {
+                    le.Hate.find(s_ghost, app.ropeway.enemy.HateTargetInfo.FindSourceType.Sight);
                     if (me != null) le.Hate.lose(me);
                     try { le.Ctrl.ActionTarget?.setTargetObject(s_ghost); } catch { }
-                } else if (le.ChasingGhost) {
+                } else if (!partner && le.ChasingGhost) {
                     le.Hate.lose(s_ghost);
                     if (me != null) le.Hate.find(me, app.ropeway.enemy.HateTargetInfo.FindSourceType.Touch);
                     try { if (me != null) le.Ctrl.ActionTarget?.setTargetObject(me); } catch { }
@@ -2456,6 +2469,33 @@ public class CoopNet {
                 }
             } catch (Exception e) { API.LogInfo($"[CoopNet] target switch failed for {kv.Key.ToString().Substring(0, 8)}: {e.Message}"); le.NextTargetPush = now + 5000; }
         }
+    }
+
+    // Why zombies kept coming back to me: RE2 is single-player, and each enemy's EnemySensor
+    // only ever looks for the one real player (EnemyManager.CurrentPlayerObject). Every frame it
+    // sees me, it adds attention/hate for me; P2's body is never "seen", so its hate just decays.
+    // Fix: for an enemy P2 owns (P2 is nearer), replace that sight check with one that looks for
+    // P2's body instead, using the game's own line-of-sight test and hate/attention calls.
+    // Hearing and touch still work normally, so shooting next to it or bumping into it still counts.
+    [MethodHook(typeof(app.ropeway.enemy.sensor.EnemySensor), nameof(app.ropeway.enemy.sensor.EnemySensor.checkSightSensor), MethodHookType.Pre, false)]
+    static PreHookResult OnEnemySight(Span<ulong> args) {
+        try {
+            if (s_unloaded || !s_enemiesTargetGhost || s_ghost == null || s_role == Role.None || args.Length < 2) return PreHookResult.Continue;
+            LocalEnemy le;
+            lock (s_sensorLock) if (!s_bySensor.TryGetValue(args[1], out le)) return PreHookResult.Continue;
+            if (s_clock.ElapsedMilliseconds >= le.PartnerOwnsUntil || le.Hate == null) return PreHookResult.Continue;
+            var sensor = ManagedObject.ToManagedObject(args[1]).As<app.ropeway.enemy.sensor.EnemySensor>();
+            var g = s_ghost.Transform.Position; var e = le.Go.Transform.Position;
+            float dx = g.x - e.x, dz = g.z - e.z;
+            if (dx * dx + dz * dz < 25f * 25f) {
+                var head = Vec(g.x, g.y + 1.5f, g.z);
+                if (sensor.isThroughSight(head, Vec(e.x, e.y + 1.6f, e.z))) {
+                    le.Hate.attention(s_ghost, s_ghost, head, app.ropeway.enemy.HateTargetInfo.ATTENTION_MAX, app.ropeway.enemy.HateTargetInfo.FindSourceType.Sight);
+                    s_ghostSightings++;
+                }
+            }
+            return PreHookResult.Skip; // don't let it see me while P2 is the nearer player
+        } catch { return PreHookResult.Continue; }
     }
 
     static void CheckStuckKills(long now) {

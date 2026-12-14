@@ -76,6 +76,24 @@ static class FakePeer {
         Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(id.ToByteArray()); w.Write(owned || moveBy != 0); w.Write(x); w.Write(best.y); w.Write(z); w.Write(best.yaw); w.Write(hp); w.Write(best.kind); });
         Console.WriteLine($"{what}: enemy {best.id.ToString().Substring(0, 8)} {MathF.Sqrt(bestD):F1} m from you, hp {best.hp} -> {hp}{(moveBy != 0 ? $", moved {moveBy} m" : "")}");
     }
+    // t: keep telling the game we own this enemy (as a real partner does 5x a second while nearer it)
+    static Guid chaseId; static int chaseTick;
+    static void ToggleChase() {
+        if (chaseId != Guid.Empty) { chaseId = Guid.Empty; Console.WriteLine("Let go of the enemy; it's the game's again"); return; }
+        float bestD = float.MaxValue;
+        lock (enemyLock) foreach (var e in gameEnemies) {
+            float d = (e.x - rx) * (e.x - rx) + (e.z - rz) * (e.z - rz);
+            if (e.hp > 0 && d < bestD) { bestD = d; chaseId = e.id; }
+        }
+        Console.WriteLine(chaseId == Guid.Empty ? "The game hasn't reported any living enemies near it" : $"Claimed enemy {chaseId.ToString().Substring(0, 8)} ({MathF.Sqrt(bestD):F1} m from you); it should go after FakePeer's body when it can see it");
+    }
+    static void SendChaseClaim(IPEndPoint to) {
+        if (chaseId == Guid.Empty || ++chaseTick % 4 != 0) return;
+        (Guid id, float x, float y, float z, float yaw, int hp, int kind) e = default; bool found = false;
+        lock (enemyLock) foreach (var c in gameEnemies) if (c.id == chaseId) { e = c; found = true; }
+        if (!found || e.hp <= 0) return;
+        Send(to, w => { w.Write(MsgEnemies); w.Write((byte)1); w.Write(e.id.ToByteArray()); w.Write(true); w.Write(e.x); w.Write(e.y); w.Write(e.z); w.Write(e.yaw); w.Write(e.hp); w.Write(e.kind); });
+    }
     static bool rHas;
     static uint rSeq;
     static int packetsIn;
@@ -148,6 +166,7 @@ static class FakePeer {
                 Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); w.Write(gameBullet);
                     int look = fakeLooksLike >= 0 ? fakeLooksLike : (gameLooksLike == 1 ? 0 : 1);
                     w.Write(look); w.Write(gameCostume); });
+                SendChaseClaim(to);
 
                 if (now - lastPing >= 1000) {
                     lastPing = now;
@@ -207,7 +226,7 @@ static class FakePeer {
                         case 'k': SendEnemyChange(p2, "Killed", hp => 0, 0); break;
                         case 'j': SendEnemyChange(p2, "Shot", hp => hp / 2, 0); break;
                         case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
-                        case 't': SendEnemyChange(p2, "Chasing FakePeer for 10 s", hp => hp, 0, owned: true); break;
+                        case 't': ToggleChase(); break;
                         case 'u': SendEnemyChange(p2, "Halved under a different id", hp => hp / 2, 0, newId: true); break;
                         case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
@@ -253,7 +272,7 @@ FakePeer debug commands (click this window, then press a key):
              r  refuse gifts on/off (tests items coming back)
   Enemies    k  kill the enemy nearest you      j  halve its health
              n  move it 3 m (as if P2 owned it and it walked)
-             t  make it chase FakePeer's body for 10 s (as if it were nearer P2)
+             t  claim the enemy nearest you, like a real P2 who is nearer it (press again to let go)
              u  halve its health using a different id (tests pairing of mid-game spawns)
   Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
              b  end it

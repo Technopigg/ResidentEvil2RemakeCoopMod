@@ -155,13 +155,15 @@ aren't mapped.
   so either player's shots count and deaths play out normally in both games.
 - Position: the player nearer an enemy owns it (ties go to the host). The other game snaps it to the
   owner's position when it drifts more than 1.5 m.
-- Targets: an enemy the partner owns (it's nearer them) is told to hunt the partner's body in your game
-  (`EnemyHateController.find(ghost, Sight)`); when it becomes yours again it `lose`s the body. Toggle in the menu.
+- Targets: RE2's enemy senses only look for the one real player (`EnemyManager.CurrentPlayerObject`), so every
+  frame a zombie sees you it re-adds hate for you. For an enemy the partner owns (nearer them), a pre-hook on
+  `EnemySensor.checkSightSensor` replaces its sight check with one for the partner's body (game's own
+  `isThroughSight` + `EnemyHateController.attention`). Hearing and touch stay normal. Toggle in the menu.
 - Mid-game spawns: enemies that spawn from triggers can get different ids on each PC. Each enemy carries its
   `KindID`, and an unknown id is paired with your nearest unclaimed enemy of the same kind within 4 m.
 - Kills from the partner are delivered as a fatal hit (`DamageInfo` with `IsKill` into `HitController_OnHitDamage`), so the zombie runs its normal death; `dead()` throws inside the game.
-- FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m, `t` makes it chase
-  FakePeer's body, `u` halves its health under a different id (pairing test).
+- FakePeer: `k` kills the enemy nearest you, `j` halves its health, `n` moves it 3 m, `t` claims it like a
+  nearer partner (press again to let go), `u` halves its health under a different id (pairing test).
 
 ## Step 10: cutscenes, boss fights and teleport (protocol v11)
 
