@@ -1356,8 +1356,8 @@ public class CoopNet {
     static readonly (int leon, int claire, float ratio, string label)[] s_gunPairs = {
         (1,  9,  1.0f, "Matilda / SLS 60 (starting handguns)"),
         (2,  3,  1.0f, "M19 / JMB Hp3 (second handguns)"),
-        (11, 42, 0.5f, "W-870 shotgun / GM 79 grenade launcher (Safety Deposit Room locker)"),
-        (31, 21, 10f,  "Lightning Hawk magnum / MQ 11 SMG (S.T.A.R.S. office armory)"),
+        (11, 21, 10f,  "W-870 shotgun / MQ 11 SMG"),
+        (31, 42, 1.0f, "Lightning Hawk magnum / GM 79 grenade launcher"),
         (43, 44, 0.5f, "Chemical Flamethrower / Spark Shot (sewer cage puzzle)"),
     };
 

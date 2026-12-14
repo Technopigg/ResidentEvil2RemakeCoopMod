@@ -89,19 +89,19 @@ Co-op model: in Leon's campaign the partner plays **Claire**, in Claire's campai
 The host plays the campaign's lead; joining ticks "I play the partner character" automatically.
 - The partner's own player is re-dressed as the other lead, and their body on the host's screen wears the
   look the partner reports (character + costume).
-- **Counterpart guns**, paired by where each campaign hands them out:
+- **Counterpart guns**, paired by role (the person's design choice):
 
-  | Leon | Claire | Where |
+  | Leon | Claire | Role |
   | --- | --- | --- |
   | Matilda (WP0000) | SLS 60 (WP0800) | starting handguns |
   | M19 (WP0100) | JMB Hp3 (WP0200) | second handguns (pairing is a guess) |
-  | W-870 shotgun (WP1000) | GM 79 grenade launcher (WP4100) | Safety Deposit Room locker |
-  | Lightning Hawk (WP3000) | MQ 11 SMG (WP2000) | S.T.A.R.S. office armory |
+  | W-870 shotgun (WP1000) | MQ 11 SMG (WP2000) | close-range power |
+  | Lightning Hawk (WP3000) | GM 79 grenade launcher (WP4100) | heavy hitter |
   | Chemical Flamethrower (WP4200) | Spark Shot (WP4300) | sewer cage puzzle |
 
   When one player finds a gun, the other gets their character's version. If the partner picks up the
   lead's gun in their own world, it is swapped for their version on the spot.
 - **Ammo conversion**: ammo for the other lead's guns that the partner picks up becomes ammo for their own
-  counterpart gun (shells to grenade rounds x0.5, magnum rounds to SMG rounds x10, fuel to needles x0.5:
+  counterpart gun (shells to SMG rounds x10, magnum rounds to grenade rounds x1, fuel to needles x0.5:
   first guesses, tune in play). Handgun ammo is shared and not converted.
 - FakePeer looks like the other lead by default; add `leon` or `claire` to force one.
