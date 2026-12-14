@@ -125,3 +125,16 @@ The host plays the campaign's lead; joining ticks "I play the partner character"
 - Pickups in areas the other player hasn't loaded yet are remembered and removed when that area loads.
 - Solo test: Co-op Net > World items > "Test: pretend P2 took the nearest item" runs the same code a
   real partner's pickup would. FakePeer prints a line for every pickup the game reports.
+
+## Step 8: story and trigger flags (protocol v9)
+
+RE2's event triggers (enemies bursting in, lickers, window zombies, Mr. X, doors, cutscenes) run on flags in
+`GlobalUserDataManager`: a trigger sets a flag, and spawners such as `EnemySpawnController` wait on flags.
+CoopNet hooks `setFlag(Guid, bool)`, so whoever trips a trigger, host or guest, the flag is sent to the other
+game and set there too, and the same event fires in both worlds. Flags are idempotent and each change is sent
+once, so a trigger both players trip is still one event.
+
+Solo test with FakePeer (use a save you don't mind changing):
+1. Connect FakePeer and play a little past an event. FakePeer prints each flag and saves it to `flags.txt`.
+2. Load an earlier save, connect again, and press `p` in FakePeer to play the flags back. The game should
+   act as if the partner tripped those triggers. `c` clears the file.

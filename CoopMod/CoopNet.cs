@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 8; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect
+    const int ProtocolVersion = 9; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -79,11 +79,12 @@ public class CoopNet {
     static float s_markerNdcX, s_markerNdcY, s_markerDist;
 
     [PluginEntryPoint]
-    public static void Main() { LoadBoxed(); API.LogInfo("[CoopNet] loaded"); }
+    public static void Main() { LoadBoxed(); InstallFlagHook(); API.LogInfo("[CoopNet] loaded"); }
 
     [PluginExitPoint]
     public static void Unload() {
         Stop();
+        s_unloaded = true; // the flag hook may outlive a script reload; it checks this and does nothing
         DespawnGhost(); // a script reload would otherwise orphan the body
         API.LogInfo("[CoopNet] unloaded");
     }
@@ -681,6 +682,7 @@ public class CoopNet {
         ImGui.Separator();
         DrawCharacterUI();
         DrawWorldUI();
+        DrawFlagUI();
         DrawItemsUI();
         ImGui.Separator();
         ImGui.Checkbox("Show P2 marker", ref s_showMarker);
@@ -943,7 +945,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1280,6 +1282,11 @@ public class CoopNet {
             case EvPickupTaken: {
                 uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
                 PartnerTookPickup(key, item, wt);
+                break;
+            }
+            case EvFlag: {
+                var g = new Guid(r.ReadBytes(16)); bool v = r.ReadBoolean();
+                ApplyRemoteFlag(g, v);
                 break;
             }
             case EvKeysBoxed: {
@@ -1895,6 +1902,85 @@ public class CoopNet {
             "P2 holds: " + string.Join(", ", System.Linq.Enumerable.Select(s_partnerKeys, kv => $"{DescribeItem(kv.Key, 0)} x{kv.Value}")));
         ImGui.Text("If P2 leaves, their key items go to your item box automatically.");
         if (s_boxedForPartner.Count > 0) ImGui.Text($"Boxed for P2 while they were away: {s_boxedForPartner.Count} kinds (handed back when they reconnect)");
+        ImGui.TreePop();
+    }
+
+    // ---------------- story / trigger flags (step 8) ----------------
+    // RE2's event triggers (enemies bursting in, lickers, window zombies, Mr. X, doors and cutscenes)
+    // are driven by flags in GlobalUserDataManager: a trigger sets a flag, and spawners such as
+    // EnemySpawnController wait for flags (their On/Off CheckFlag). So whoever trips a trigger, host
+    // or guest, the flag change is sent to the other game and set there too, and the same trigger
+    // fires in both worlds. Flags are idempotent, so a trigger both players trip is still one event.
+    static bool s_syncFlags = true;
+    static bool s_flagHookOk;
+    static volatile bool s_unloaded;
+    static MethodHook s_flagHook;
+    [ThreadStatic] static bool s_applyingRemoteFlag;
+    static readonly Dictionary<Guid, bool> s_flagsSent = new();
+    static readonly List<string> s_flagLog = new();
+    static readonly object s_flagLogLock = new();
+    static int s_flagsOut, s_flagsIn;
+
+    static void InstallFlagHook() {
+        try {
+            foreach (var m in app.ropeway.gamemastering.GlobalUserDataManager.REFType.GetMethods()) {
+                if (m.Name != "setFlag") continue;
+                var ps = m.GetParameters();
+                if (ps.Count != 2 || !ps[0].Type.FullName.Contains("Guid")) continue;
+                s_flagHook = m.AddHook(false);
+                s_flagHook.AddPre(OnSetFlag);
+                s_flagHookOk = true;
+                API.LogInfo("[CoopNet] flag hook installed on setFlag(Guid, bool)");
+                return;
+            }
+            API.LogError("[CoopNet] setFlag(Guid, bool) not found; story flag sync is off");
+        } catch (Exception e) { API.LogError("[CoopNet] flag hook failed: " + e.Message); }
+    }
+
+    static PreHookResult OnSetFlag(Span<ulong> args) {
+        try {
+            if (s_unloaded || !s_syncFlags || s_applyingRemoteFlag || s_role == Role.None || args.Length < 4) return PreHookResult.Continue;
+            if (!ManagedObject.IsManagedObject(args[1])) return PreHookResult.Continue; // unexpected layout: don't touch memory
+            if (args[2] == 0) return PreHookResult.Continue;
+            var bytes = new byte[16];
+            System.Runtime.InteropServices.Marshal.Copy(new IntPtr((long)args[2]), bytes, 0, 16);
+            var g = new Guid(bytes);
+            bool v = (args[3] & 0xFF) != 0;
+            lock (s_flagsSent) {
+                if (s_flagsSent.TryGetValue(g, out var last) && last == v) return PreHookResult.Continue;
+                s_flagsSent[g] = v;
+            }
+            s_flagsOut++;
+            LogFlag($"me   {g} = {v}");
+            SendEvent(EvFlag, w => { w.Write(g.ToByteArray()); w.Write(v); });
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    static void ApplyRemoteFlag(Guid g, bool v) {
+        s_flagsIn++;
+        LogFlag($"P2   {g} = {v}");
+        if (!s_syncFlags) return;
+        try {
+            var gm = API.GetManagedSingletonT<app.ropeway.gamemastering.GlobalUserDataManager>();
+            if (gm == null) return;
+            lock (s_flagsSent) s_flagsSent[g] = v; // don't echo it back
+            s_applyingRemoteFlag = true;
+            gm.setFlag(_System.Guid.Parse(g.ToString()), v);
+        } catch (Exception e) { API.LogError("[CoopNet] set remote flag failed: " + e.Message); }
+        finally { s_applyingRemoteFlag = false; }
+    }
+
+    static void LogFlag(string line) {
+        API.LogInfo("[CoopNet] flag " + line);
+        lock (s_flagLogLock) { s_flagLog.Add(line); if (s_flagLog.Count > 8) s_flagLog.RemoveAt(0); }
+    }
+
+    static void DrawFlagUI() {
+        if (!ImGui.TreeNode("Story triggers (step 8)")) return;
+        ImGui.Checkbox("Sync story/trigger flags (enemy spawns, events) both ways", ref s_syncFlags);
+        ImGui.Text(s_flagHookOk ? $"Hook OK.  Sent {s_flagsOut}, received {s_flagsIn}" : "Hook not installed (see log)");
+        lock (s_flagLogLock) foreach (var l in s_flagLog) ImGui.Text(l);
         ImGui.TreePop();
     }
 

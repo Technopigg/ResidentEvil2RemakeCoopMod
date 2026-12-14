@@ -19,7 +19,10 @@
 //   w  pretend FakePeer (Claire) found the MQ 11 SMG, so a Leon game gets the W-870
 //   e  pretend FakePeer found the GM 79, so a Leon game gets the Lightning Hawk
 //   r  toggle refusing gifts (sends them back, to test the refund path)
+//   p  play back every story flag recorded in flags.txt (pretend the partner tripped those triggers)
+//   c  clear flags.txt
 // FakePeer also answers the game's F5 ammo requests by sending what was asked for.
+// Every story flag the game sends is printed and appended to flags.txt (next to where you run it).
 
 using System;
 using System.Diagnostics;
@@ -29,9 +32,9 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 8; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 9; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
     static int gameBullet;
@@ -144,6 +147,20 @@ static class FakePeer {
                         case 'w': SendEvent(p2, EvWeaponFound, w => { w.Write(21); w.Write("MQ 11 SMG"); }); Console.WriteLine("Told the game we found the MQ 11 SMG (Leon should get the W-870)"); break;
                         case 'e': SendEvent(p2, EvWeaponFound, w => { w.Write(42); w.Write("GM 79 grenade launcher"); }); Console.WriteLine("Told the game we found the GM 79 (Leon should get the Lightning Hawk)"); break;
                         case 'r': refuseGifts = !refuseGifts; Console.WriteLine("Refuse gifts: " + refuseGifts); break;
+                        case 'p': {
+                            if (!File.Exists("flags.txt")) { Console.WriteLine("No flags.txt yet"); break; }
+                            int n = 0;
+                            foreach (var line in File.ReadAllLines("flags.txt")) {
+                                var parts = line.Split(' ');
+                                if (parts.Length != 2 || !Guid.TryParse(parts[0], out var g)) continue;
+                                bool v = parts[1] == "True";
+                                SendEvent(p2, EvFlag, w => { w.Write(g.ToByteArray()); w.Write(v); });
+                                n++;
+                            }
+                            Console.WriteLine($"Played back {n} flags, as if the partner tripped them");
+                            break;
+                        }
+                        case 'c': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
                 }
             }
@@ -209,6 +226,12 @@ static class FakePeer {
                 uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
                 Console.WriteLine($"Game picked up item {item}{(wt > 0 ? $" / weapon {wt}" : "")} (spot {key:x8}); a real partner's copy would vanish now");
                 if (item >= 67 && wt <= 0) Console.WriteLine("  (key item: the game now holds it; if FakePeer quits, it would land in our item box)");
+                break;
+            }
+            case EvFlag: {
+                var g = new Guid(r.ReadBytes(16)); bool v = r.ReadBoolean();
+                Console.WriteLine($"Game set story flag {g} = {v}");
+                File.AppendAllText("flags.txt", $"{g} {v}{Environment.NewLine}");
                 break;
             }
             case EvKeysBoxed: {
