@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 14; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive
+    const int ProtocolVersion = 15; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -1429,6 +1429,7 @@ public class CoopNet {
         bool f7 = focused && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
         bool f8 = focused && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         PollTradeKeys(focused);
+        PollBringBackKey(focused);
         if (f7 && !s_f7Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(true); else AnswerGift(true); }
         if (f8 && !s_f8Down) { if (s_cutscenePrompt) AnswerCutscenePrompt(false); else AnswerGift(false); }
         s_f7Down = f7; s_f8Down = f8;
@@ -1604,7 +1605,7 @@ public class CoopNet {
         } catch { }
     }
 
-    static bool DownedActive() => s_downedEnabled && !s_allowDeath && s_role != Role.None && s_remoteHasPlayer && !s_partnerDowned;
+    static bool DownedActive() => s_downedEnabled && !s_allowDeath && s_role != Role.None && s_remoteHasPlayer && !s_partnerDowned && !s_partnerOut;
 
     // Lower a lethal hit to leave 1 HP. Returns true when it clamped.
     static bool ClampLethal(Span<ulong> args, int index) {
@@ -1695,6 +1696,12 @@ public class CoopNet {
     static void BleedOut(string why) {
         s_downed = false;
         UndoDownPose();
+        if (s_spectateEnabled && s_role != Role.None && s_remoteHasPlayer && !s_partnerDowned && !s_partnerOut) { GoOut(why); return; }
+        RealDeath(why);
+    }
+
+    static void RealDeath(string why) {
+        if (s_out) LeaveOut(false);
         SendEvent(EvDowned, w => w.Write((byte)2));
         Toast(why);
         s_allowDeath = true;
@@ -1709,6 +1716,7 @@ public class CoopNet {
         FindMyHitPoints(now);
         if (s_clampLog != null) { API.LogInfo("[CoopNet] " + s_clampLog); s_clampLog = null; }
         if (s_pendingDown != 0) { int why = s_pendingDown; s_pendingDown = 0; GoDown(why == 2 ? "finishing move" : "lethal hit"); }
+        UpdateOut(now);
         if (!s_downed) return;
         if (s_role == Role.None || !s_remoteHasPlayer) { GetUp("partner gone", false); return; }
         if (s_partnerDowned) { BleedOut("You're both down"); return; }
@@ -1897,20 +1905,167 @@ public class CoopNet {
     }
 
     static void PartnerDownedChanged(byte state) {
-        bool was = s_partnerDowned;
+        bool was = s_partnerDowned, wasOut = s_partnerOut;
         s_partnerDowned = state == 1;
+        s_partnerOut = state == 3;
         s_reviveProgress = 0f;
         if (state == 1 && !was) Toast("P2 is down! Get to them and hold E (A) to revive");
-        else if (state == 0 && was) Toast("P2 is back up");
-        else if (state == 2) Toast("P2 didn't make it");
+        else if (state == 0 && (was || wasOut)) Toast("P2 is back up");
+        else if (state == 3) Toast($"P2 is out and watching you. Bring them back with a healing item: {BringBackKeyName} or the Downed menu");
+        else if (state == 2) { Toast("P2 didn't make it"); if (s_out) RealDeath("P2 didn't make it either"); }
         if (state == 1 && s_downed) BleedOut("You're both down");
+        if (state == 3 && s_downed) RealDeath("You're both out");
     }
 
     static void RevivedByPartner() {
+        if (s_out) { s_reviveCount++; LeaveOut(true); Toast("P2 brought you back"); return; }
         if (!s_downed) return;
         s_reviveCount++;
         GetUp("revived by P2", true);
         Toast("P2 picked you up");
+    }
+
+    // ---------------- out: bled out while the partner is still up ----------------
+    // Instead of a game over you're "out": your character is hidden, can't be hurt or grabbed, and is
+    // quietly moved along with your partner (so the world around them stays loaded on your PC), while
+    // your camera follows their body from behind. Your partner can bring you back at any time by
+    // using up one healing item (green herb, mixed herb or first aid spray): F9, or the Downed menu.
+    // You come back next to them with a third of your health. If they go down and bleed out too, or
+    // die, it's a real game over for both.
+    static bool s_spectateEnabled = true, s_out, s_partnerOut, s_bringBackNeedsItem = true, s_camFlip;
+    static long s_nextOutWarp;
+    static volatile bool s_bringBackRequested;
+    static float s_camDist = 3f, s_camHeight = 1.8f;
+    const int VK_F9 = 0x78;
+    const string BringBackKeyName = "F9";
+    static bool s_f9Down;
+
+    static void GoOut(string why) {
+        s_out = true;
+        s_downed = false;
+        Disarm();
+        RestrictOut(true);
+        try { var go = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer; if (go != null) go.DrawSelf = false; } catch { }
+        SendEvent(EvDowned, w => w.Write((byte)3));
+        Toast(why + ". You're out: watching P2 until they bring you back");
+        API.LogInfo("[CoopNet] out (" + why + "), spectating P2");
+    }
+
+    static void LeaveOut(bool backInGame) {
+        if (!s_out) return;
+        s_out = false;
+        RestrictOut(false);
+        try { var go = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer; if (go != null) go.DrawSelf = true; } catch { }
+        if (backInGame) {
+            WarpMe(s_remoteX + 1f, s_remoteY, s_remoteZ);
+            try {
+                var hp = s_myCondition?.HitPointController;
+                if (hp != null) {
+                    int target = Math.Max(1, hp.DefaultHitPoint / 3);
+                    if (hp.CurrentHitPoint < target) s_myCondition.recoveryHitPoint(target - hp.CurrentHitPoint);
+                    hp.Invincible = false;
+                }
+            } catch { }
+            try { var inv = GetInventory(); if (inv != null && s_disarmedSlots.Count > 0) inv.equipSlot(s_disarmedSlots[0]); } catch { }
+            s_disarmedSlots.Clear();
+            SendEvent(EvDowned, w => w.Write((byte)0));
+        }
+        API.LogInfo("[CoopNet] back in the game" + (backInGame ? "" : " (to die)"));
+    }
+
+    static void WarpMe(float x, float y, float z) {
+        try {
+            var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            if (player == null) return;
+            var c = player.getComponent(app.ropeway.CharacterHandler.REFType.GetRuntimeType().As<_System.Type>());
+            if (c != null) (c as IObject).As<app.ropeway.CharacterHandler>().warp(Vec(x, y, z), player.Transform.Rotation);
+            else player.Transform.Position = Vec(x, y, z);
+        } catch { }
+    }
+
+    static ManagedObject s_outRestriction;
+    static void RestrictOut(bool on) {
+        try {
+            var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            if (player == null) return;
+            s_restrictType ??= app.ropeway.survivor.SurvivorRestrictionCollector.REFType.GetRuntimeType().As<_System.Type>();
+            var c = player.getComponent(s_restrictType); if (c == null) return;
+            var col = (c as IObject).As<app.ropeway.survivor.SurvivorRestrictionCollector>();
+            if (on) {
+                s_outRestriction ??= app.ropeway.SurvivorDefine.Restriction.Request.REFType.CreateInstance(0).Globalize();
+                var req = s_outRestriction.As<app.ropeway.SurvivorDefine.Restriction.Request>();
+                req.Layer = app.ropeway.SurvivorDefine.Restriction.Layer.Npc;
+                req.Target = app.ropeway.SurvivorDefine.Restriction.Target.Hide | app.ropeway.SurvivorDefine.Restriction.Target.Invincible
+                    | app.ropeway.SurvivorDefine.Restriction.Target.IgnoreGrapple | app.ropeway.SurvivorDefine.Restriction.Target.IgnoreBlow
+                    | app.ropeway.SurvivorDefine.Restriction.Target.DisabledCharacterController;
+                col.register(req); col.apply();
+            } else { col.unregister(app.ropeway.SurvivorDefine.Restriction.Layer.Npc); col.apply(); }
+        } catch (Exception e) { API.LogInfo("[CoopNet] out restriction failed: " + e.Message); }
+    }
+
+    static void UpdateOut(long now) {
+        if (s_bringBackRequested) { s_bringBackRequested = false; BringPartnerBack(); }
+        if (!s_out) return;
+        if (s_role == Role.None || !s_remoteHasPlayer) { LeaveOut(true); Toast("P2 left, you're back in"); return; }
+        KeepDisarmed(now);
+        if (now >= s_nextOutWarp) { s_nextOutWarp = now + 1000; WarpMe(s_remoteX, s_remoteY, s_remoteZ); }
+        try { var go = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer; if (go != null && go.DrawSelf) go.DrawSelf = false; } catch { }
+    }
+
+    // Follow camera: behind and above P2's body, looking at their shoulders. Written after the game's
+    // own camera update (late update) and again just before the scene is locked for rendering.
+    [Callback(typeof(LateUpdateBehavior), CallbackType.Post)]
+    public static void OnSpectateLate() { if (s_out) PlaceSpectateCamera(); }
+    [Callback(typeof(BeforeLockSceneRendering), CallbackType.Pre)]
+    public static void OnSpectateBeforeRender() { if (s_out) PlaceSpectateCamera(); }
+
+    static void PlaceSpectateCamera() {
+        try {
+            if (!s_smValid) return;
+            var cam = via.SceneManager.MainView?.PrimaryCamera;
+            var t = cam?.GameObject?.Transform;
+            if (t == null) return;
+            float fx = MathF.Sin(s_smYaw), fz = MathF.Cos(s_smYaw);
+            float cx = s_smX - fx * s_camDist, cy = s_smY + s_camHeight, cz = s_smZ - fz * s_camDist;
+            float lx = s_smX - cx, ly = s_smY + 1.3f - cy, lz = s_smZ - cz;
+            if (s_camFlip) { lx = -lx; ly = -ly; lz = -lz; } // in case this camera looks down -Z
+            float yaw = MathF.Atan2(lx, lz), pitch = -MathF.Atan2(ly, MathF.Sqrt(lx * lx + lz * lz));
+            float cyw = MathF.Cos(yaw * 0.5f), syw = MathF.Sin(yaw * 0.5f), cp = MathF.Cos(pitch * 0.5f), sp = MathF.Sin(pitch * 0.5f);
+            t.Position = Vec(cx, cy, cz);
+            var q = t.Rotation; // yaw (Y) then pitch (X)
+            q.w = cyw * cp; q.x = cyw * sp; q.y = syw * cp; q.z = -syw * sp;
+            t.Rotation = q;
+        } catch { }
+    }
+
+    static readonly string[] HealOrder = { "green herb", "mixed herb", "herb", "first aid" };
+    static void BringPartnerBack() {
+        if (!s_partnerOut) { Toast("P2 isn't out"); return; }
+        if (s_downed || s_out) return;
+        if (s_bringBackNeedsItem) {
+            var inv = GetInventory(); if (inv == null) return;
+            int best = -1, bestRank = 99; string bestName = null;
+            var slots = inv.Slots;
+            for (int i = 0; i < slots.Count; i++) {
+                var sl = slots[i]; if (sl == null || sl.IsBlank || sl.IsWeapon) continue;
+                string n = SlotName(sl), low = n.ToLowerInvariant();
+                if (low.Contains("red herb") || low.Contains("blue herb")) continue; // those don't heal on their own
+                int r = Array.FindIndex(HealOrder, h => low.Contains(h));
+                if (r >= 0 && r < bestRank) { bestRank = r; best = sl.Index; bestName = n; }
+            }
+            if (best < 0) { Toast("You need a healing item (herb or first aid spray) to bring P2 back"); return; }
+            inv.reduceSlot(best, 1);
+            Toast($"Used {bestName} to bring P2 back");
+        } else Toast("Bringing P2 back");
+        s_partnerOut = false;
+        s_reviveCount++;
+        SendEvent(EvRevive, w => { });
+    }
+
+    static void PollBringBackKey(bool focused) {
+        bool f9 = focused && (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        if (f9 && !s_f9Down && s_partnerOut) BringPartnerBack();
+        s_f9Down = f9;
     }
 
     static void UpdateReviveHold(bool focused, bool padA) {
@@ -1930,6 +2085,8 @@ public class CoopNet {
     }
 
     static void DrawDownedOverlay(List<string> lines) {
+        if (s_out) lines.Add("YOU'RE OUT.  Watching P2 until they bring you back.");
+        if (s_partnerOut) lines.Add($"P2 is out.  {BringBackKeyName}: use a healing item to bring them back");
         if (!s_downed) return;
         long left = Math.Max(0, (s_downedUntil - s_clock.ElapsedMilliseconds) / 1000);
         lines.Add($"YOU'RE DOWN.  P2 can pick you up: {left} s");
@@ -1939,7 +2096,7 @@ public class CoopNet {
         if (!ImGui.TreeNode("Downed and revive")) return;
         ImGui.Checkbox("Go down instead of dying while P2 is connected", ref s_downedEnabled);
         ImGui.SliderFloat("Bleed-out time (s)", ref s_bleedOutSec, 15f, 180f, "%.0f");
-        ImGui.Text($"Me: {(s_downed ? "DOWN" : "up")}   P2: {(s_partnerDowned ? "DOWN" : "up")}   downs {s_downCount}, revives {s_reviveCount}   (hp hooks on: {(s_myHpAddr != 0 ? "yes" : "no")})");
+        ImGui.Text($"Me: {(s_out ? "OUT" : s_downed ? "DOWN" : "up")}   P2: {(s_partnerOut ? "OUT" : s_partnerDowned ? "DOWN" : "up")}   downs {s_downCount}, revives {s_reviveCount}   (hp hooks on: {(s_myHpAddr != 0 ? "yes" : "no")})");
         ImGui.Text("Down pose:"); ImGui.SameLine();
         if (ImGui.RadioButton("on the floor", s_downPose == 1)) s_downPose = 1; ImGui.SameLine();
         if (ImGui.RadioButton("standing", s_downPose == 0)) s_downPose = 0;
@@ -1950,12 +2107,20 @@ public class CoopNet {
             if (ImGui.Button("Next >##dm")) { s_downChoice = (s_downChoice + 1) % s_downCandidates.Count; s_replayDown = true; }
             ImGui.SameLine(); ImGui.Text("(while down, shows it straight away)");
         } else ImGui.Text("Lying-down animation: found the first time you go down");
+        ImGui.Checkbox("Bleeding out with P2 still up: watch P2 instead of game over", ref s_spectateEnabled);
+        ImGui.Checkbox("Bringing P2 back uses a healing item", ref s_bringBackNeedsItem);
+        if (s_partnerOut && ImGui.Button($"Bring P2 back ({BringBackKeyName})")) s_bringBackRequested = true;
+        ImGui.SliderFloat("Watch camera distance", ref s_camDist, 1.5f, 6f, "%.1f");
+        ImGui.SliderFloat("Watch camera height", ref s_camHeight, 0.5f, 3f, "%.1f");
+        ImGui.Checkbox("Watch camera faces the wrong way (flip)", ref s_camFlip);
+        if (ImGui.Button("Test: go out now (skip the bleed-out)")) s_testOut = true;
+        ImGui.SameLine();
         if (ImGui.Button("Test: go down now")) s_pendingDown = 1;
         ImGui.SameLine();
         if (ImGui.Button("Test: get up")) s_testGetUp = true;
         ImGui.TreePop();
     }
-    static volatile bool s_testGetUp, s_replayDown;
+    static volatile bool s_testGetUp, s_replayDown, s_testOut;
 
     // ---------------- menu ----------------
     static void DrawItemsUI() {
@@ -2873,8 +3038,8 @@ public class CoopNet {
 
     static bool IOwn(float ex, float ez) {
         if (!s_remoteHasPlayer) return true;
-        if (s_downed && !s_partnerDowned) return false; // a downed player isn't a target; the partner's game runs the fight
-        if (s_partnerDowned && !s_downed) return true;
+        if ((s_downed || s_out) && !s_partnerDowned) return false; // a downed player isn't a target; the partner's game runs the fight
+        if ((s_partnerDowned || s_partnerOut) && !s_downed) return true;
         float dm = (ex - s_localX) * (ex - s_localX) + (ez - s_localZ) * (ez - s_localZ);
         float dp = (ex - s_remoteX) * (ex - s_remoteX) + (ez - s_remoteZ) * (ez - s_remoteZ);
         return dm < dp || (dm == dp && s_role == Role.Host);
@@ -2893,7 +3058,7 @@ public class CoopNet {
             if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
             CheckStuckKills(now);
             foreach (var le in s_enemies.Values) if (le.Puppet && now >= le.PartnerOwnsUntil) ReleasePuppet(le);
-            if (s_downed) ForgetMe(now);
+            if (s_downed || s_out) ForgetMe(now);
             UpdateTargets(now);
             s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}, sightings of P2's body: {s_ghostSightings}, run by P2's game: {s_puppetCount} (motions copied {s_puppetMotions})";
         } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
@@ -3132,14 +3297,14 @@ public class CoopNet {
         try {
             if (s_unloaded || s_role == Role.None || args.Length < 2) return PreHookResult.Continue;
             if (!s_enemiesTargetGhost || s_ghost == null) {
-                if (!s_downed) return PreHookResult.Continue;
+                if (!s_downed && !s_out) return PreHookResult.Continue;
                 lock (s_sensorLock) if (!s_bySensor.ContainsKey(args[1])) return PreHookResult.Continue;
                 return PreHookResult.Skip;
             }
             LocalEnemy le;
             lock (s_sensorLock) if (!s_bySensor.TryGetValue(args[1], out le)) return PreHookResult.Continue;
             if (s_clock.ElapsedMilliseconds >= le.PartnerOwnsUntil || le.Hate == null)
-                return s_downed ? PreHookResult.Skip : PreHookResult.Continue; // a downed player is invisible to them
+                return (s_downed || s_out) ? PreHookResult.Skip : PreHookResult.Continue; // a downed or out player is invisible to them
             var sensor = ManagedObject.ToManagedObject(args[1]).As<app.ropeway.enemy.sensor.EnemySensor>();
             var g = s_ghost.Transform.Position; var e = le.Go.Transform.Position;
             float dx = g.x - e.x, dz = g.z - e.z;
@@ -3289,7 +3454,7 @@ public class CoopNet {
         ExpireGiftOffers(now);
         // hide P2's body while a cutscene plays on my screen
         if (s_ghost != null) {
-            bool hide = s_inCutscene;
+            bool hide = s_inCutscene || s_partnerOut;
             if (hide != s_ghostHiddenForCutscene) {
                 try { s_ghost.DrawSelf = !hide; } catch { }
                 s_ghostHiddenForCutscene = hide;
@@ -3331,7 +3496,8 @@ public class CoopNet {
         ScanWorldItems(now);
         UpdateEnemies(now);
         UpdateCutscenes(now);
-        if (s_testGetUp) { s_testGetUp = false; GetUp("test button", true); }
+        if (s_testGetUp) { s_testGetUp = false; if (s_out) LeaveOut(true); else GetUp("test button", true); }
+        if (s_testOut) { s_testOut = false; if (!s_out) { if (s_downed) { s_downed = false; UndoDownPose(); } GoOut("Test"); } }
         UpdateDowned(now);
         if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
         if (s_testAction != 0) RunTestAction();
