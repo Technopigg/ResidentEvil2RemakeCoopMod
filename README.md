@@ -107,3 +107,12 @@ The host plays the campaign's lead; joining ticks "I play the partner character"
   PCs flip the same ones. It applies to areas loaded after connecting, and both players need it on.
   Handgun ammo is shared and not split. A gun picked up with ammo loaded still converts that ammo.
 - FakePeer looks like the other lead by default; add `leon` or `claire` to force one.
+
+## Step 7: world item sync (protocol v6)
+
+- While connected, every item spot in the loaded areas is tracked by its GUID (the same on both PCs).
+- When one player picks something up, the other player's copy disappears too. Key items (item ids 67
+  and up) are needed in both worlds, so the other player also gets a copy in their inventory.
+- Pickups in areas the other player hasn't loaded yet are remembered and removed when that area loads.
+- Solo test: Co-op Net > World items > "Test: pretend P2 took the nearest item" runs the same code a
+  real partner's pickup would. FakePeer prints a line for every pickup the game reports.

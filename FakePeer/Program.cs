@@ -29,9 +29,9 @@ using System.Net.Sockets;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 5; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 6; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
     static int gameBullet;
@@ -203,6 +203,11 @@ static class FakePeer {
             case EvWeaponFound: {
                 int wt = r.ReadInt32(); string name = r.ReadString();
                 Console.WriteLine($"Game found weapon {name} ({wt})");
+                break;
+            }
+            case EvPickupTaken: {
+                uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
+                Console.WriteLine($"Game picked up item {item}{(wt > 0 ? $" / weapon {wt}" : "")} (spot {key:x8}); a real partner's copy would vanish now");
                 break;
             }
         }

@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 5; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance
+    const int ProtocolVersion = 6; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -677,6 +677,7 @@ public class CoopNet {
         }
         ImGui.Separator();
         DrawCharacterUI();
+        DrawWorldUI();
         DrawItemsUI();
         ImGui.Separator();
         ImGui.Checkbox("Show P2 marker", ref s_showMarker);
@@ -938,7 +939,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1253,6 +1254,11 @@ public class CoopNet {
             case EvNotice:
                 Toast(r.ReadString());
                 break;
+            case EvPickupTaken: {
+                uint key = r.ReadUInt32(); int item = r.ReadInt32(); int wt = r.ReadInt32();
+                PartnerTookPickup(key, item, wt);
+                break;
+            }
             case EvItemGift: {
                 byte kind = r.ReadByte(); int id = r.ReadInt32(); int number = r.ReadInt32(); int bullet = r.ReadInt32(); string name = r.ReadString();
                 if (kind == GiftWeapon) {
@@ -1644,6 +1650,109 @@ public class CoopNet {
         return PreHookResult.Continue;
     }
 
+    // ---------------- world item sync (step 7) ----------------
+    // Every item spot in the loaded scene is tracked by its GUID key (same on both PCs). When one
+    // player picks something up, the other player's copy disappears too, so loot isn't doubled.
+    // Key items (ids from 67 up: sm72+, keys, jewels, parts) are needed in BOTH worlds to progress,
+    // so the partner also gets a copy in their inventory. Pickups in areas the partner hasn't loaded
+    // yet are remembered and removed when that area loads.
+    static bool s_syncPickups = true;
+    class WorldItem { public app.ropeway.item.ItemPositions Ip; public int Item, Weapon; public bool HadChild; }
+    static readonly Dictionary<uint, WorldItem> s_world = new();
+    static readonly HashSet<uint> s_takenByPartner = new();   // remove these when seen
+    static readonly HashSet<uint> s_removedForPartner = new(); // I removed it, don't report it back
+    static long s_lastWorldScan, s_lastWorldFull;
+    static int s_sentTaken, s_gotTaken;
+    static string s_worldStatus = "";
+    const int FirstKeyItemId = 67;
+
+    static void ScanWorldItems(long now) {
+        if (!s_syncPickups || s_role == Role.None) { s_world.Clear(); return; }
+        if (now - s_lastWorldScan < 500) return;
+        s_lastWorldScan = now;
+        try {
+            if (now - s_lastWorldFull > 3000) {
+                s_lastWorldFull = now;
+                s_itemPosType ??= app.ropeway.item.ItemPositions.REFType.GetRuntimeType().As<_System.Type>();
+                var found = via.SceneManager.CurrentScene.findComponents(s_itemPosType);
+                var alive = new HashSet<uint>();
+                foreach (var c in found) {
+                    if (c == null) continue;
+                    var ip = (c as IObject).As<app.ropeway.item.ItemPositions>();
+                    uint key = PickupKey(ip);
+                    alive.Add(key);
+                    if (!s_world.ContainsKey(key))
+                        s_world[key] = new WorldItem { Ip = ip, Item = (int)ip.InitializeItemId, Weapon = (int)ip.InitializeWeaponId, HadChild = ip.hasChild() };
+                    if (s_takenByPartner.Contains(key) && s_world[key].HadChild) RemoveForPartner(key, s_world[key]);
+                }
+                foreach (var k in new List<uint>(s_world.Keys)) if (!alive.Contains(k)) s_world.Remove(k);
+                int on = 0; foreach (var w in s_world.Values) if (w.HadChild) on++;
+                s_worldStatus = $"{on} items on the ground in loaded areas";
+            }
+            foreach (var kv in s_world) {
+                bool has;
+                try { has = kv.Value.Ip.hasChild(); } catch { continue; }
+                if (kv.Value.HadChild && !has) {
+                    if (s_removedForPartner.Remove(kv.Key)) { }               // my own removal for P2
+                    else {
+                        var w = kv.Value; uint key = kv.Key;
+                        SendEvent(EvPickupTaken, bw => { bw.Write(key); bw.Write(w.Item); bw.Write(w.Weapon); });
+                        s_sentTaken++;
+                        API.LogInfo($"[CoopNet] I picked up {DescribeItem(w.Item, w.Weapon)} (key {key:x8}), told P2");
+                    }
+                }
+                kv.Value.HadChild = has;
+            }
+        } catch (Exception e) { s_worldStatus = "World scan failed: " + e.Message; }
+    }
+
+    static string DescribeItem(int item, int weapon) =>
+        weapon > 0 ? WeaponName(weapon) : ((app.ropeway.gamemastering.Item.ID)item).ToString();
+
+    static void RemoveForPartner(uint key, WorldItem w) {
+        s_takenByPartner.Remove(key);
+        s_removedForPartner.Add(key);
+        try { w.Ip.vanishItemAndSave(); }
+        catch { try { w.Ip.requestKillChildren(); } catch (Exception e) { API.LogError("[CoopNet] remove pickup failed: " + e.Message); } }
+    }
+
+    static void PartnerTookPickup(uint key, int item, int weapon) {
+        s_gotTaken++;
+        if (s_world.TryGetValue(key, out var w) && w.HadChild) RemoveForPartner(key, w);
+        else s_takenByPartner.Add(key); // not loaded here yet: remove when it appears
+        if (weapon <= 0 && item >= FirstKeyItemId) {
+            int got = AddItem(item, 1);
+            Toast(got > 0 ? $"P2 picked up {DescribeItem(item, weapon)}, you got a copy" : $"P2 picked up {DescribeItem(item, weapon)}, but your inventory is full");
+        } else {
+            Toast($"P2 picked up {DescribeItem(item, weapon)}; it's gone from your world too");
+        }
+    }
+
+    // Solo test: act as if P2 picked up the item spot nearest to me.
+    static volatile bool s_fakeTakeRequested;
+    static void FakePartnerTakeNearest() {
+        uint best = 0; float bestD = float.MaxValue; WorldItem bw = null;
+        foreach (var kv in s_world) {
+            if (!kv.Value.HadChild) continue;
+            try {
+                var p = (kv.Value.Ip as IObject).As<via.Component>().GameObject.Transform.Position;
+                float dx = p.x - s_localX, dz = p.z - s_localZ, d = dx * dx + dz * dz;
+                if (d < bestD) { bestD = d; best = kv.Key; bw = kv.Value; }
+            } catch { }
+        }
+        if (bw == null) { Toast("No item on the ground nearby (connect first so items are tracked)"); return; }
+        API.LogInfo($"[CoopNet] test: pretending P2 took {DescribeItem(bw.Item, bw.Weapon)} {MathF.Sqrt(bestD):F1} m away");
+        PartnerTookPickup(best, bw.Item, bw.Weapon);
+    }
+
+    static void DrawWorldUI() {
+        if (!ImGui.TreeNode("World items (step 7)")) return;
+        ImGui.Checkbox("Sync pickups: what one player takes disappears for the other (key items: both get one)", ref s_syncPickups);
+        ImGui.Text($"{s_worldStatus}.  Told P2 about {s_sentTaken} pickups, P2 told me about {s_gotTaken}.  Waiting to remove: {s_takenByPartner.Count}");
+        if (ImGui.Button("Test: pretend P2 took the nearest item")) s_fakeTakeRequested = true;
+        ImGui.TreePop();
+    }
+
     static void DrawCharacterUI() {
         if (!ImGui.TreeNode("Characters (step 6)")) return;
         int scen = ScenarioCharacter();
@@ -1662,5 +1771,7 @@ public class CoopNet {
         KeepSelfDressed(now);
         KeepGhostDressed();
         ScanPickups(now);
+        ScanWorldItems(now);
+        if (s_fakeTakeRequested) { s_fakeTakeRequested = false; FakePartnerTakeNearest(); }
     }
 }
