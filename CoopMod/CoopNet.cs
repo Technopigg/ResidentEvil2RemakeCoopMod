@@ -569,10 +569,16 @@ public class CoopNet {
             var body = GetMotion(s_ghost);
             if (mine == null || body == null) { s_animStatus = "Borrow banks: no player or no body"; return; }
             int myCount = mine.getDynamicMotionBankCount(), bodyCount = body.getDynamicMotionBankCount();
-            if (myCount <= 0) { s_animStatus = "Borrow banks: your player has no dynamic banks to share"; return; }
-            body.setDynamicMotionBankCount(bodyCount + myCount);
-            for (int i = 0; i < myCount; i++) body.setDynamicMotionBank(bodyCount + i, mine.getDynamicMotionBank(i));
-            s_animStatus = $"Borrowed {myCount} motion banks (body had {bodyCount})";
+            // Main bank list first (bank 1, the base locomotion, lives here, not in the dynamic list).
+            string mainNote = "main bank list kept";
+            try {
+                var asset = mine.MotionBankAsset;
+                if (asset != null) { body.MotionBankAsset = asset; mainNote = "main bank list copied"; }
+            } catch (Exception e) { mainNote = "main bank list copy failed: " + e.Message; }
+            // Then mirror the dynamic list exactly (replacing, so pressing twice doesn't stack copies).
+            body.setDynamicMotionBankCount(myCount);
+            for (int i = 0; i < myCount; i++) body.setDynamicMotionBank(i, mine.getDynamicMotionBank(i));
+            s_animStatus = $"Borrowed {myCount} dynamic motion banks (body had {bodyCount}), {mainNote}";
             API.LogInfo("[CoopNet] " + s_animStatus);
         } catch (Exception e) {
             s_animStatus = "Borrow banks failed: " + e.Message;
