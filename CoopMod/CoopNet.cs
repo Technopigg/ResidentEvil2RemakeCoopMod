@@ -298,6 +298,13 @@ public class CoopNet {
                 SpawnGhost(s_lastSpawnIndex);
             }
         }
+        // Partner body appears by itself once the partner is in the game (unless you removed it by hand).
+        if (s_autoPartnerBody && !s_bodyRemovedByHand && s_ghost == null && s_respawnAt < 0
+            && s_role != Role.None && s_remoteHasPlayer && now >= s_nextAutoBody) {
+            s_nextAutoBody = now + 3000; // first try may only start loading the prefab
+            API.LogInfo("[CoopNet] partner is in the game, adding their body");
+            SpawnPartnerBody();
+        }
     }
 
     // ---------------- ghost body (step 4b) ----------------
@@ -347,7 +354,7 @@ public class CoopNet {
     // Requests from the menu are carried out here, on the game thread.
     static void ProcessGhostRequests() {
         if (s_scanRequested) { s_scanRequested = false; ScanPrefabs(); }
-        if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); s_lastSpawnIndex = -1; } // manual removal: don't bring it back
+        if (s_despawnRequested) { s_despawnRequested = false; DespawnGhost(); s_lastSpawnIndex = -1; s_bodyRemovedByHand = true; } // manual removal: don't bring it back
         if (s_partnerBodyRequested) { s_partnerBodyRequested = false; SpawnPartnerBody(); }
         if (s_borrowBanksRequested) { s_borrowBanksRequested = false; if (s_ghost != null) BorrowBanks(); }
         int idx = s_spawnRequest;
@@ -398,7 +405,10 @@ public class CoopNet {
     static volatile bool s_peerGone, s_peerBack;
 
     static volatile bool s_partnerBodyRequested;
+    static bool s_autoPartnerBody = true, s_bodyRemovedByHand;
+    static long s_nextAutoBody;
     static void SpawnPartnerBody() {
+        s_bodyRemovedByHand = false;
         ScanPrefabs(); // refreshes the "ready" flags after a load
         string want = $"ACTOR PL{(ScenarioCharacter() == Claire ? "1000" : "0000")} ";
         int idx = s_prefabLabels.FindIndex(l => l.StartsWith(want));
@@ -773,6 +783,7 @@ public class CoopNet {
         if (ImGui.Button("Scan survivor prefabs")) s_scanRequested = true;
         ImGui.SameLine();
         if (ImGui.Button("Spawn partner body")) s_partnerBodyRequested = true;
+        ImGui.SameLine(); ImGui.Checkbox("Add it automatically", ref s_autoPartnerBody);
         ImGui.SameLine();
         if (ImGui.Button("Borrow my animation banks")) s_borrowBanksRequested = true;
         ImGui.TextWrapped("Spawn partner body uses the campaign lead's skeleton (ACTOR PL0000 in Leon's campaign) dressed as the partner, "
@@ -2573,6 +2584,7 @@ public class CoopNet {
     static int s_remoteAppearanceType = -1, s_remoteAppearanceCostume = -1;
     static int s_dressedGhostAs = -2;
     static long s_lastSelfDress;
+    static ulong s_selfDressedAddr; static int s_selfDressedAs = -1;
     static string s_charStatus = "";
 
     static int ScenarioCharacter() {
@@ -2614,13 +2626,16 @@ public class CoopNet {
             var changer = GetChanger(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
             if (changer == null) return;
             int want = MyCharacter();
-            int have = (int)changer.SurvivorType;
-            if (s_playAsPartner && have != want) {
+            int have = (int)changer.SurvivorType; // keeps reporting the campaign lead even after change(), so it can't tell us we're dressed
+            ulong addr = (changer as IObject).GetAddress();
+            if (s_playAsPartner && (addr != s_selfDressedAddr || want != s_selfDressedAs)) {
                 changer.change((app.ropeway.SurvivorDefine.SurvivorType)want, changer.CurrentCostume);
+                s_selfDressedAddr = addr; s_selfDressedAs = want; // once per player object (area loads make a new one)
                 s_charStatus = $"Dressed you as {CharName(want)}";
                 API.LogInfo("[CoopNet] " + s_charStatus);
             }
-            s_appearanceType = (int)changer.SurvivorType;
+            if (!s_playAsPartner) s_selfDressedAddr = 0;
+            s_appearanceType = s_playAsPartner ? want : have;
             s_appearanceCostume = (int)changer.CurrentCostume;
         } catch (Exception e) {
             s_charStatus = "Self dress failed: " + e.Message;
