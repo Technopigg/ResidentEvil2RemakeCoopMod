@@ -207,7 +207,7 @@ static class FakePeer {
                         case 'k': SendEnemyChange(p2, "Killed", hp => 0, 0); break;
                         case 'j': SendEnemyChange(p2, "Shot", hp => hp / 2, 0); break;
                         case 'n': SendEnemyChange(p2, "Moved", hp => hp, 3f); break;
-                        case 't': SendEnemyChange(p2, "Now chasing FakePeer", hp => hp, 0, owned: true); break;
+                        case 't': SendEnemyChange(p2, "Chasing FakePeer for 10 s", hp => hp, 0, owned: true); break;
                         case 'u': SendEnemyChange(p2, "Halved under a different id", hp => hp / 2, 0, newId: true); break;
                         case 'x': File.WriteAllText("flags.txt", ""); Console.WriteLine("Cleared flags.txt"); break;
                     }
@@ -253,7 +253,7 @@ FakePeer debug commands (click this window, then press a key):
              r  refuse gifts on/off (tests items coming back)
   Enemies    k  kill the enemy nearest you      j  halve its health
              n  move it 3 m (as if P2 owned it and it walked)
-             t  make it chase FakePeer's body (as if it were nearer P2)
+             t  make it chase FakePeer's body for 10 s (as if it were nearer P2)
              u  halve its health using a different id (tests pairing of mid-game spawns)
   Cutscenes  v  start a pretend cutscene where FakePeer stands (game gets the F7/F8 prompt)
              b  end it

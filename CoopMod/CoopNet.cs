@@ -2233,7 +2233,7 @@ public class CoopNet {
     // Known gap: each game's zombies still pick their targets from that game's own player.
     static bool s_syncEnemies = true;
     struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp, Kind; }
-    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public int TargetsGhost; }
+    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; }
     static readonly Dictionary<Guid, LocalEnemy> s_enemies = new();
     static readonly object s_enemyInLock = new();
     static List<EnemyNet> s_enemyIn;
@@ -2290,6 +2290,7 @@ public class CoopNet {
             if (incoming != null) ApplyEnemies(incoming);
             if (now - s_lastEnemySend >= 200) { s_lastEnemySend = now; SendEnemies(); }
             CheckStuckKills(now);
+            UpdateTargets(now);
             s_enemyStatus = $"{s_enemies.Count} enemies tracked here, {s_enemyMatched} matched with P2's ({s_aliasMade} paired by position).  Damage applied from P2: {s_enemyDamageApplied}, position fixes: {s_enemySnaps}, set to hunt P2's body: {s_ghostTargets}";
         } catch (Exception e) { s_enemyStatus = "Enemy sync error: " + e.Message; }
     }
@@ -2365,16 +2366,8 @@ public class CoopNet {
                 }
                 // target: an enemy the partner owns (it's nearer them) hunts P2's body in my game,
                 // one I own hunts me. Hate list supports several targets; find/lose switch between them.
-                if (s_enemiesTargetGhost && le.Hate != null && s_ghost != null && hp != null && hp.IsLive) {
-                    int want = e.Owned ? 1 : 0;
-                    if (le.TargetsGhost != want + 1) {
-                        try {
-                            if (want == 1) { le.Hate.find(s_ghost, app.ropeway.enemy.HateTargetInfo.FindSourceType.Sight); s_ghostTargets++; }
-                            else le.Hate.lose(s_ghost);
-                            le.TargetsGhost = want + 1;
-                        } catch { le.TargetsGhost = want + 1; }
-                    }
-                }
+                // (applied every frame in UpdateTargets; a packet only says who owns it, for the next 10 s)
+                le.PartnerOwnsUntil = e.Owned ? s_clock.ElapsedMilliseconds + 10000 : 0;
                 // position: follow the owner
                 if (e.Owned && hp != null && hp.IsLive) {
                     var t = le.Go.Transform;
@@ -2398,14 +2391,71 @@ public class CoopNet {
     // If that still doesn't make them fall, an opt-in fallback hides them 4 s later.
     static readonly Dictionary<Guid, long> s_killCheck = new();
     static bool s_hideStuckKills = false; // fallback, off unless the death path doesn't work
+    // dead() throws inside the game (log 2026-12-14), and HP 0 alone leaves the zombie standing.
+    // So hand the enemy a fatal hit the way a bullet does: a DamageInfo with IsKill into its own
+    // HitController_OnHitDamage, which runs the death reaction (fall over, ragdoll, stop attacking).
     static void KillEnemy(Guid id, LocalEnemy le, int hpNow) {
         var steps = new List<string>();
-        try { le.Hp.addDamage(hpNow); steps.Add("hp 0"); } catch (Exception e) { steps.Add("addDamage failed: " + e.Message); }
-        try { le.Ctrl.dead(app.ropeway.EquipmentDefine.WeaponCategory.Handgun); steps.Add("dead()"); } catch (Exception e) { steps.Add("dead failed: " + e.Message); }
-        try { le.Ctrl.applyDead(); steps.Add("applyDead()"); } catch (Exception e) { steps.Add("applyDead failed: " + e.Message); }
+        try {
+            var di = app.Collision.HitController.DamageInfo.REFType.CreateInstance(0).As<app.Collision.HitController.DamageInfo>();
+            di.clear();
+            int dmg = Math.Max(hpNow, 1) + 1000;
+            di.OriginalDamage = dmg; di.Damage = dmg; di.DamageRatio = 1f; di.IsKill = true;
+            var me = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            var from = s_ghost ?? me;
+            if (from != null) {
+                var a = from.Transform.Position; var b = le.Go.Transform.Position;
+                float dx = b.x - a.x, dz = b.z - a.z, l = MathF.Max(0.01f, MathF.Sqrt(dx * dx + dz * dz));
+                di.DamageDir = Vec(dx / l, 0f, dz / l);
+                di.AttackOwnerObject = me ?? from;
+            }
+            le.Ctrl.HitController_OnHitDamage(di);
+            steps.Add($"fatal hit ({dmg})");
+        } catch (Exception e) { steps.Add("fatal hit failed: " + e.Message); }
+        int left = -1; try { left = le.Hp.CurrentHitPoint; } catch { }
+        if (left > 0) { try { le.Hp.addDamage(left); steps.Add($"hp {left} -> 0 by addDamage"); } catch (Exception e) { steps.Add("addDamage failed: " + e.Message); } }
         bool live = true; try { live = le.Ctrl.IsLive; } catch { }
         API.LogInfo($"[CoopNet] P2 killed enemy {id.ToString().Substring(0, 8)}: {string.Join(", ", steps)}; game says alive={live}");
         s_killCheck[id] = s_clock.ElapsedMilliseconds + 4000;
+    }
+
+    // Enemies the partner owns (nearer them) go after the partner's body; the rest after me.
+    // The game re-picks targets every frame from sight and hate, so push the hate and the
+    // action target a few times a second, not once.
+    static void UpdateTargets(long now) {
+        if (!s_enemiesTargetGhost || s_ghost == null) return;
+        var me = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+        foreach (var kv in s_enemies) {
+            var le = kv.Value;
+            if (le.Hate == null || now < le.NextTargetPush) continue;
+            le.NextTargetPush = now + 250;
+            try {
+                if (le.Hp == null || !le.Hp.IsLive) continue;
+                bool partner = now < le.PartnerOwnsUntil;
+                if (partner) {
+                    if (!le.ChasingGhost) le.Hate.find(s_ghost, app.ropeway.enemy.HateTargetInfo.FindSourceType.Touch);
+                    le.Hate.addHate(s_ghost, 1000f);
+                    if (me != null) le.Hate.lose(me);
+                    try { le.Ctrl.ActionTarget?.setTargetObject(s_ghost); } catch { }
+                } else if (le.ChasingGhost) {
+                    le.Hate.lose(s_ghost);
+                    if (me != null) le.Hate.find(me, app.ropeway.enemy.HateTargetInfo.FindSourceType.Touch);
+                    try { if (me != null) le.Ctrl.ActionTarget?.setTargetObject(me); } catch { }
+                }
+                bool logNow = le.LogTargetAt != 0 && now >= le.LogTargetAt;
+                if (logNow) le.LogTargetAt = 0;
+                if (partner != le.ChasingGhost || logNow) {
+                    if (partner != le.ChasingGhost) le.LogTargetAt = now + 1500; // look again once the game has had time to react
+                    le.ChasingGhost = partner;
+                    if (partner && !logNow) s_ghostTargets++;
+                    string tgt = "?"; int n = -1;
+                    try { tgt = le.Hate.CurrentTarget?.TargetGameObject?.Name ?? "none"; } catch { }
+                    try { n = le.Hate.HateTargetList.Count; } catch { }
+                    string act = "?"; try { act = le.Ctrl.ActionTarget?.TargetObject?.Name ?? "none"; } catch { }
+                    API.LogInfo($"[CoopNet] enemy {kv.Key.ToString().Substring(0, 8)} {(logNow ? "1.5 s later" : "now")} {(partner ? "chases P2's body" : "back on me")}: hate target {tgt} ({n} in list), action target {act}");
+                }
+            } catch (Exception e) { API.LogInfo($"[CoopNet] target switch failed for {kv.Key.ToString().Substring(0, 8)}: {e.Message}"); le.NextTargetPush = now + 5000; }
+        }
     }
 
     static void CheckStuckKills(long now) {
