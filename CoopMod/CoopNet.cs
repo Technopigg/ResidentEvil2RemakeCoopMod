@@ -1244,7 +1244,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13, EvSummon = 14;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1594,6 +1594,11 @@ public class CoopNet {
             case EvNotice:
                 Toast(r.ReadString());
                 break;
+            case EvSummon: {
+                float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle();
+                if (!s_out && !s_downed) { RequestTeleport(x, y, z); Toast("P2 brought you to them"); }
+                break;
+            }
             case EvDoor: {
                 byte kind = r.ReadByte(); string name = r.ReadString();
                 float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle();
@@ -2736,10 +2741,21 @@ public class CoopNet {
         SendEvent(EvRevive, w => { w.Write(s_localX); w.Write(s_localY); w.Write(s_localZ); });
     }
 
+    static bool s_f10Down, s_f11Down;
+    static void SummonPartner() {
+        float x = s_localX, y = s_localY, z = s_localZ;
+        SendEvent(EvSummon, w => { w.Write(x); w.Write(y); w.Write(z); });
+        Toast("Asked P2's game to bring them to you");
+    }
     static void PollBringBackKey(bool focused) {
         bool f9 = focused && (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
         if (f9 && !s_f9Down && s_partnerOut) BringPartnerBack();
         s_f9Down = f9;
+        // F10: go to P2.  F11: bring P2 to me.
+        bool f10 = focused && (GetAsyncKeyState(0x79) & 0x8000) != 0, f11 = focused && (GetAsyncKeyState(0x7A) & 0x8000) != 0;
+        if (f10 && !s_f10Down && s_role != Role.None && s_remoteHasPlayer && !s_out && !s_downed) RequestTeleport(s_remoteX, s_remoteY, s_remoteZ);
+        if (f11 && !s_f11Down && s_role != Role.None && s_remoteHasPlayer) SummonPartner();
+        s_f10Down = f10; s_f11Down = f11;
     }
 
     static void UpdateReviveHold(bool focused, bool padA) {
@@ -4381,7 +4397,8 @@ public class CoopNet {
             if (ImGui.Button("Join them (F7)")) AnswerCutscenePrompt(true);
             ImGui.SameLine(); if (ImGui.Button("Stay here (F8)")) AnswerCutscenePrompt(false);
         }
-        if (s_remoteHasPlayer && ImGui.Button("Teleport to P2")) RequestTeleport(s_remoteX, s_remoteY, s_remoteZ);
+        if (s_remoteHasPlayer && ImGui.Button("Teleport to P2 (F10)")) RequestTeleport(s_remoteX, s_remoteY, s_remoteZ);
+        if (s_remoteHasPlayer) { ImGui.SameLine(); if (ImGui.Button("Bring P2 to me (F11)")) SummonPartner(); }
         ImGui.TreePop();
     }
 
