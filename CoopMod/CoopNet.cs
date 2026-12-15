@@ -616,6 +616,7 @@ public class CoopNet {
     // removed the last body, which left orphans such as a floating flashlight from test spawns.
     static void DespawnGhost() {
         DestroyGhostWeapon();
+        DestroyGhostFlash();
         foreach (var go in s_spawned) {
             try { via.GameObject.destroy(go); } catch { }
         }
@@ -898,11 +899,116 @@ public class CoopNet {
                     fixedN++;
                 } catch { }
             });
+            if (fixedN == 0) { EnsureGhostFlash(me); return; } // the body has no flashlight of its own: build one
             string st2 = $"Flashlight: {fixedN} piece(s) attached like yours ({mine.Count} on you)";
             if (st2 != s_flashStatus) { s_flashStatus = st2; API.LogInfo("[CoopNet] " + st2); }
         } catch (Exception e) { s_flashStatus = "Flashlight attach failed: " + e.Message; }
     }
     static string s_flashStatus = "";
+
+    // ---- the body's own flashlight ----
+    // P2's body (an ACTOR prefab) has no flashlight object at all (hierarchy.txt: CoopGhost has no
+    // children), so there is nothing to move. Instead build one: a new object on the body's l_weapon
+    // joint with a copy of my FlashLight's mesh, and copies of its light children (FakeGI point light,
+    // IESLight, LightShaft). Only render components are copied, never the app.* scripts.
+    static bool s_ghostFlashOn = true;
+    static via.GameObject s_ghostFlash, s_ghostFlashOwner;
+    static long s_nextFlashTry;
+    static readonly List<(IObject dst, IObject src)> s_flashLights = new();
+
+    static bool SkipProp(string p) =>
+        p.Contains("GameObject") || p.Contains("Owner") || p.Contains("Transform") || p.Contains("Joint") ||
+        p.Contains("Parent") || p.Contains("Folder") || p == "Enabled" || p.StartsWith("Shadow") || p.Contains("Cache");
+
+    static int CopyProps(IObject src, IObject dst) {
+        int n = 0;
+        var seen = new HashSet<string>();
+        for (var t = src.GetTypeDefinition(); t != null; t = t.ParentType) {
+            string tn = t.FullName ?? "";
+            if (tn == "via.Component" || tn == "System.Object" || tn == "via.Object") break;
+            foreach (var m in t.GetMethods()) {
+                try {
+                    string name = m.Name;
+                    if (m.IsStatic() || !name.StartsWith("set_") || m.GetNumParams() != 1) continue;
+                    string prop = name.Substring(4);
+                    if (SkipProp(prop) || !seen.Add(prop)) continue;
+                    var v = src.Call("get_" + prop, new object[0]);
+                    if (v == null) continue;
+                    dst.Call(name, new object[] { v });
+                    n++;
+                } catch { }
+            }
+        }
+        return n;
+    }
+
+    static bool IsRenderPart(string typeName) =>
+        typeName.StartsWith("via.render.") && (typeName.Contains("Light") || typeName == "via.render.Mesh" || typeName == "via.render.LightShaft");
+
+    static via.GameObject CloneRenderObject(via.GameObject src, string name, via.Transform parent) {
+        var go = via.GameObject.create(name);
+        if (go == null) return null;
+        var t = go.Transform; var st = src.Transform;
+        t.setParent(parent, false);
+        var lp = st.LocalPosition; t.LocalPosition = Vec(lp.x, lp.y, lp.z);
+        var sq = st.LocalRotation; var q = t.LocalRotation; q.x = sq.x; q.y = sq.y; q.z = sq.z; q.w = sq.w; t.LocalRotation = q;
+        foreach (var c in src.Components) {
+            var io = c as IObject; var td = io?.GetTypeDefinition(); if (td == null) continue;
+            string tn = td.FullName ?? "";
+            if (!IsRenderPart(tn)) continue;
+            var nc = go.createComponent(td.GetRuntimeType().As<_System.Type>()) as IObject;
+            if (nc == null) continue;
+            int n = CopyProps(io, nc);
+            if (tn.Contains("Light")) {
+                try { nc.Call("set_ShadowEnable", new object[] { false }); } catch { } // one shadow-casting flashlight is enough
+                s_flashLights.Add((nc, io));
+            }
+            API.LogInfo($"[CoopNet] flashlight copy: {name} {tn}, {n} settings copied");
+        }
+        return go;
+    }
+
+    static void DestroyGhostFlash() {
+        if (s_ghostFlash != null) { try { via.GameObject.destroy(s_ghostFlash); } catch { } }
+        s_ghostFlash = null; s_ghostFlashOwner = null; s_flashLights.Clear();
+    }
+
+    static void EnsureGhostFlash(via.GameObject me) {
+        if (!s_ghostFlashOn || s_ghost == null) { if (s_ghostFlash != null) DestroyGhostFlash(); return; }
+        if (s_ghostFlash != null && s_ghostFlashOwner != s_ghost) { s_ghostFlash = null; s_flashLights.Clear(); } // went with an old body
+        if (s_ghostFlash == null) {
+            long now = s_clock.ElapsedMilliseconds;
+            if (now < s_nextFlashTry) return;
+            s_nextFlashTry = now + 10000;
+            via.GameObject mine = null;
+            ForEachDescendant(me, (go, d) => { try { if (mine == null && go.Name == "FlashLight") mine = go; } catch { } });
+            if (mine == null) { s_flashStatus = "No flashlight on you to copy"; return; }
+            try {
+                var root = CloneRenderObject(mine, "CoopGhostFlashLight", s_ghost.Transform);
+                if (root == null) { s_flashStatus = "Couldn't create the body's flashlight"; return; }
+                string joint = mine.Transform.ParentJoint;
+                if (!string.IsNullOrEmpty(joint)) root.Transform.ParentJoint = joint;
+                var c = mine.Transform.Child; int guard = 0;
+                while (c != null && guard++ < 20) {
+                    var cg = c.GameObject;
+                    CloneRenderObject(cg, "CoopGhost" + cg.Name, root.Transform);
+                    c = c.Next;
+                }
+                s_ghostFlash = root; s_ghostFlashOwner = s_ghost;
+                s_flashStatus = $"Gave P2's body a flashlight on {joint} ({s_flashLights.Count} lights)";
+                API.LogInfo("[CoopNet] " + s_flashStatus);
+            } catch (Exception e) { s_flashStatus = "Body flashlight failed: " + e.Message; API.LogInfo("[CoopNet] " + s_flashStatus); }
+        }
+        // lights follow mine (on in the dark, off where I have it off) and go out in cutscenes
+        foreach (var (dst, src) in s_flashLights) {
+            try {
+                bool on = !s_ghostHiddenForCutscene && (bool)src.Call("get_Enabled", new object[0]);
+                if ((bool)dst.Call("get_Enabled", new object[0]) != on) dst.Call("set_Enabled", new object[] { on });
+            } catch { }
+        }
+        try { bool show = !s_ghostHiddenForCutscene; if (s_ghostFlash != null && s_ghostFlash.DrawSelf != show) s_ghostFlash.DrawSelf = show; } catch { }
+    }
+
 
     // One-time dump of my player's and the body's object trees, to see what hangs where.
     static void DumpHierarchies() {
@@ -4524,6 +4630,7 @@ public class CoopNet {
     static void DrawBodyExtrasUI() {
         if (!ImGui.TreeNode("P2's body: gun, flashlight, colliders, smoothing")) return;
         ImGui.Checkbox("Show P2's gun", ref s_showPartnerGun);
+        ImGui.Checkbox("Give P2's body a flashlight (copy of yours)", ref s_ghostFlashOn);
         ImGui.Checkbox("Switch off colliders on P2's body (stops it blocking your aim)", ref s_ghostNoColliders);
         ImGui.SliderFloat("Blend between motions (frames)", ref s_blendFrames, 0f, 20f);
         ImGui.SliderFloat("Resync when this many frames off", ref s_resyncFrames, 2f, 30f);
