@@ -3895,15 +3895,20 @@ public class CoopNet {
             if (s_unloaded || s_replayingHit || args.Length < 3 || args[2] == 0 || !ManagedObject.IsManagedObject(args[2])) return PreHookResult.Continue;
             var src = ManagedObject.ToManagedObject(args[2]);
             var info = src.As<app.Collision.HitController.DamageInfo>();
-            if (s_hitTemplate == null) {
+            // Only a player's real shot makes a good pattern. The friend's log kept a door's 0-damage
+            // touch as the pattern, and a pattern minutes old points at objects that may be gone
+            // (that kill threw inside callbackDamageHit). So keep the latest player hit.
+            string owner = "?", weapon = "?";
+            try { owner = info.AttackOwnerObject?.Name ?? "none"; } catch { }
+            try { weapon = info.WeaponGameObject?.Name ?? "none"; } catch { }
+            if (!owner.StartsWith("pl") || info.Damage <= 0) return PreHookResult.Continue;
+            {
                 var t = app.Collision.HitController.DamageInfo.REFType.CreateInstance(0).Globalize();
                 t.As<app.Collision.HitController.DamageInfo>().copy(info);
-                s_hitTemplate = t;
+                var old = s_hitTemplate; s_hitTemplate = t;
+                try { (old as ManagedObject)?.ReleaseIfGlobalized(); } catch { }
             }
             if (s_hitsSeen++ < 3) {
-                string owner = "?", weapon = "?";
-                try { owner = info.AttackOwnerObject?.Name ?? "none"; } catch { }
-                try { weapon = info.WeaponGameObject?.Name ?? "none"; } catch { }
                 API.LogInfo($"[CoopNet] real hit seen: damage {info.Damage} (orig {info.OriginalDamage}), kill {info.IsKill}, wince {info.Wince}, owner {owner}, weapon {weapon}; kept as the pattern for P2's kills");
             }
         } catch (Exception e) { API.LogInfo("[CoopNet] real hit capture failed: " + e.Message); }
@@ -3942,7 +3947,15 @@ public class CoopNet {
             s_replayingHit = true;
             try {
                 var hc = le.Ctrl.HitController;
-                if (hc != null) { hc.callbackDamageHit(di); steps.Add("HitController.callbackDamageHit"); }
+                if (hc != null) {
+                    try { hc.callbackDamageHit(di); steps.Add("HitController.callbackDamageHit"); }
+                    catch { // the pattern pointed at something gone: try again with a plain hit
+                        s_hitTemplate = null;
+                        di.clear(); di.OriginalDamage = dmg; di.Damage = dmg; di.DamageRatio = 1f; di.IsKill = true;
+                        if (me != null) di.AttackOwnerObject = me;
+                        try { hc.callbackDamageHit(di); steps.Add("callbackDamageHit (plain hit, pattern was stale)"); } catch { steps.Add("callbackDamageHit failed"); }
+                    }
+                }
                 int mid = -1; try { mid = le.Hp.CurrentHitPoint; } catch { }
                 steps.Add($"hp {before} -> {mid}");
                 // In testing hp reached 0 this way but the zombie stood idle until one more real shot landed.
