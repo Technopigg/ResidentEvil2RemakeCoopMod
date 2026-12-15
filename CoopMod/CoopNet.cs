@@ -781,7 +781,17 @@ public class CoopNet {
             if (em == null) return;
             int wt = (int)em.CurrentWeaponType;
             s_localWeaponType = wt > 0 && wt < 1000 ? wt : 0;
-            var w = em.getMainWeapon();
+            via.GameObject w = null;
+            try { w = em.getMainWeapon(); } catch { }
+            if (w == null || string.IsNullOrEmpty(w.Transform.ParentJoint)) {
+                // getMainWeapon gave nothing on the Game Pass build: the gun is a child of my player
+                // named wpNNNN hanging from a hand joint (hierarchy.txt: "wp0000 @r_weapon")
+                var c = player?.Transform.Child; int guard = 0;
+                while (c != null && guard++ < 200) {
+                    try { var go = c.GameObject; string nm = go.Name ?? ""; if (nm.StartsWith("wp") && !string.IsNullOrEmpty(c.ParentJoint)) { w = go; break; } } catch { }
+                    c = c.Next;
+                }
+            }
             if (w == null) return;
             var t = w.Transform;
             string joint = t.ParentJoint;
@@ -806,7 +816,18 @@ public class CoopNet {
         int want = s_showPartnerGun && !s_partnerDowned && !s_partnerOut ? s_remoteWeaponType : 0;
         if (s_ghostWeapon != null && want != s_ghostWeaponType) DestroyGhostWeapon();
         if (s_ghostWeapon == null && want > 0 && now >= s_nextWeaponTry) { s_nextWeaponTry = now + 2000; SpawnGhostWeapon(want); }
-        if (s_ghostWeapon != null) { try { bool show = !s_ghostHiddenForCutscene; if (s_ghostWeapon.DrawSelf != show) s_ghostWeapon.DrawSelf = show; } catch { s_ghostWeapon = null; } }
+        if (s_ghostWeapon != null) {
+            try {
+                bool show = !s_ghostHiddenForCutscene; if (s_ghostWeapon.DrawSelf != show) s_ghostWeapon.DrawSelf = show;
+                var gt = s_ghostWeapon.Transform;
+                string j = string.IsNullOrEmpty(s_weaponJoint) ? "r_weapon" : s_weaponJoint;
+                if (gt.ParentJoint != j) gt.ParentJoint = j; // my gun's joint may only be known after the body's gun spawned
+                if (s_weaponLocalFor == s_ghostWeaponType) {
+                    gt.LocalPosition = Vec(s_wpx, s_wpy, s_wpz);
+                    var q = gt.LocalRotation; q.x = s_wqx; q.y = s_wqy; q.z = s_wqz; q.w = s_wqw; gt.LocalRotation = q;
+                }
+            } catch { s_ghostWeapon = null; }
+        }
         // colliders and the flashlight: costume parts arrive late, so sweep now and then
         if (now >= s_nextExtrasSweep) {
             s_nextExtrasSweep = now + 3000;
@@ -838,7 +859,7 @@ public class CoopNet {
             int off = DisableLogic(go, true);
             var t = go.Transform;
             t.setParent(s_ghost.Transform, false);
-            if (!string.IsNullOrEmpty(s_weaponJoint)) t.ParentJoint = s_weaponJoint;
+            t.ParentJoint = string.IsNullOrEmpty(s_weaponJoint) ? "r_weapon" : s_weaponJoint;
             if (s_weaponLocalFor == type) {
                 t.LocalPosition = Vec(s_wpx, s_wpy, s_wpz);
                 var q = t.LocalRotation; q.x = s_wqx; q.y = s_wqy; q.z = s_wqz; q.w = s_wqw; t.LocalRotation = q;
