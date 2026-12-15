@@ -308,7 +308,23 @@ public class CoopNet {
             API.LogInfo("[CoopNet] partner is in the game, adding their body");
             SpawnPartnerBody();
         }
+        // Guest joins wherever their own save left them: once per session, jump to the host.
+        if (s_role == Role.Guest && s_joinTeleport && !s_joinTpDone && s_remoteHasPlayer && !s_peerGone
+            && s_lastHeardMs >= 0 && now - s_lastHeardMs < 1000 && !SaveBusy() && !InAnyScene()) {
+            if (s_joinTpAt < 0) s_joinTpAt = now + 3000; // let positions settle first
+            else if (now >= s_joinTpAt) {
+                s_joinTpDone = true;
+                float dx = s_remoteX - s_localX, dz = s_remoteZ - s_localZ;
+                if (dx * dx + dz * dz > 8f * 8f) {
+                    API.LogInfo($"[CoopNet] joined {MathF.Sqrt(dx * dx + dz * dz):F0} m from the host, teleporting to them");
+                    RequestTeleport(s_remoteX, s_remoteY, s_remoteZ);
+                }
+            }
+        }
+        if (s_role == Role.None) { s_joinTpDone = false; s_joinTpAt = -1; }
     }
+    static bool s_joinTeleport = true, s_joinTpDone;
+    static long s_joinTpAt = -1;
 
     // ---------------- ghost body (step 4b) ----------------
     // The game keeps prefabs for each survivor (Leon, Claire, ...) in SurvivorManager, in three
@@ -4653,6 +4669,7 @@ public class CoopNet {
             if (ImGui.Button("Join them (F7)")) AnswerCutscenePrompt(true);
             ImGui.SameLine(); if (ImGui.Button("Stay here (F8)")) AnswerCutscenePrompt(false);
         }
+        ImGui.Checkbox("Guest: jump to the host when joining", ref s_joinTeleport);
         if (s_remoteHasPlayer && ImGui.Button("Teleport to P2 (F10)")) RequestTeleport(s_remoteX, s_remoteY, s_remoteZ);
         if (s_remoteHasPlayer) { ImGui.SameLine(); if (ImGui.Button("Bring P2 to me (F11)")) SummonPartner(); }
         ImGui.TreePop();
