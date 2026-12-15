@@ -262,3 +262,10 @@ aren't mapped.
 - Cutscene detection asks ObjectUpdateAndDrawRestrictManager.isRestricted instead of counting calls
   (the guest stayed dressed as the lead after a cutscene).
 - F10 teleport to P2, F11 bring P2 to you.
+
+## Ammo goes to your own guns (2026-12-15)
+The old split (every other ammo pickup marked for the partner) is gone. Now every pickup of
+ammo for the other character's gun becomes your counterpart ammo: Claire picking up shotgun
+shells gets MQ 11 rounds, Leon keeps them. Ammo one of your own guns uses (handgun ammo) is
+never converted. Toggle: Characters (step 6) > "Ammo for the other character's guns turns into
+ammo for yours". No protocol change; it runs on each PC by itself.

@@ -3030,42 +3030,73 @@ public class CoopNet {
 
     static void ConvertAmmo(int fromItem, int amount, app.ropeway.survivor.Inventory inv) {
         if (amount <= 0 || fromItem == 0) return;
-        foreach (var p in s_gunPairs) {
-            int leonAmmo = BulletItemForWeapon(p.leon), claireAmmo = BulletItemForWeapon(p.claire);
-            if (leonAmmo == 0 || claireAmmo == 0 || leonAmmo == claireAmmo) continue;
-            int to; float ratio;
-            if (fromItem == leonAmmo) { to = claireAmmo; ratio = p.ratio; }
-            else if (fromItem == claireAmmo) { to = leonAmmo; ratio = 1f / p.ratio; }
-            else continue;
-            int give = Math.Max(1, (int)MathF.Round(amount * ratio));
-            int got = AddItem(to, give);
-            Toast($"Converted {amount} {(app.ropeway.gamemastering.Item.ID)fromItem} into {got} {(app.ropeway.gamemastering.Item.ID)to}");
-            return;
-        }
+        if (!ConvertMap().TryGetValue(fromItem, out var c)) { AddItem(fromItem, amount); return; } // my own ammo: give it back as is
+        int give = Math.Max(1, (int)MathF.Round(amount * c.ratio));
+        int got = AddItem(c.to, give);
+        Toast($"{amount} {(app.ropeway.gamemastering.Item.ID)fromItem} became {got} {(app.ropeway.gamemastering.Item.ID)c.to}");
     }
 
-    // ---------------- ammo split ----------------
-    // The campaign only places ammo for the lead's guns. While a co-op session is on, every other
-    // pickup of a paired gun's ammo (chosen from the pickup's own GUID, so both PCs pick the same ones)
-    // is turned into the partner's counterpart ammo before the game spawns it. Roughly half the
-    // shotgun shell pickups become SMG ammo, and so on. Handgun ammo is shared, so it is left alone.
-    static bool s_splitAmmo = true;
-    static int s_splitDone, s_splitKept;
-    static Dictionary<int, (int to, float ratio)> s_splitMap;
-    static int s_splitMapLead = -1;
+    // ---------------- ammo for my character ----------------
+    // (Replaces the old "every other pickup is the partner's" split, 2026-12-15.)
+    // Whoever picks up ammo for the OTHER character's gun gets their own counterpart ammo instead:
+    // Claire picking up shotgun shells gets SMG rounds, Leon picking up shotgun shells keeps them.
+    // Every pickup is converted, not every other one. Ammo that one of my own guns uses is never
+    // touched (handgun ammo is used by both leads). Gifts from the partner and the item box are
+    // treated the same way: any of the other character's ammo that lands in my inventory is converted.
+    static bool s_convertAmmo = true;
+    static int s_pickupsConverted;
+    static Dictionary<int, (int to, float ratio)> s_convMap;
+    static int s_convMapFor = -1;
+    static readonly Dictionary<int, int> s_ammoSeen = new();
+    static long s_lastPickupScan, s_lastPickupFullScan;
+    static _System.Type s_itemPosType;
+    static string s_pickupStatus = "";
 
-    static Dictionary<int, (int to, float ratio)> SplitMap() {
-        int lead = ScenarioCharacter();
-        if (s_splitMap != null && s_splitMapLead == lead && s_splitMap.Count > 0) return s_splitMap;
+    // other character's ammo item -> (my ammo item, how many of mine one of theirs is worth)
+    static Dictionary<int, (int to, float ratio)> ConvertMap() {
+        int me = MyCharacter();
+        if (s_convMap != null && s_convMapFor == me && s_convMap.Count > 0) return s_convMap;
+        var mine = new HashSet<int>();
+        foreach (var p in s_gunPairs) { int b = BulletItemForWeapon(me == Leon ? p.leon : p.claire); if (b != 0) mine.Add(b); }
         var map = new Dictionary<int, (int, float)>();
         foreach (var p in s_gunPairs) {
             int leonAmmo = BulletItemForWeapon(p.leon), claireAmmo = BulletItemForWeapon(p.claire);
             if (leonAmmo == 0 || claireAmmo == 0 || leonAmmo == claireAmmo) continue;
-            if (lead == Leon) map[leonAmmo] = (claireAmmo, p.ratio);
-            else map[claireAmmo] = (leonAmmo, 1f / p.ratio);
+            int theirs = me == Leon ? claireAmmo : leonAmmo, ours = me == Leon ? leonAmmo : claireAmmo;
+            float ratio = me == Leon ? 1f / p.ratio : p.ratio;
+            if (mine.Contains(theirs) || map.ContainsKey(theirs)) continue; // one of my guns uses it, keep it
+            map[theirs] = (ours, ratio);
         }
-        s_splitMap = map; s_splitMapLead = lead;
+        s_convMap = map; s_convMapFor = me;
         return map;
+    }
+
+    static void ScanPickups(long now) {
+        if (!s_convertAmmo || s_role == Role.None) { s_ammoSeen.Clear(); return; }
+        if (now - s_lastPickupScan < 250) return;
+        s_lastPickupScan = now;
+        var inv = GetInventory();
+        if (inv == null) { s_ammoSeen.Clear(); return; }
+        try {
+            var map = ConvertMap();
+            foreach (var kv in map) {
+                int item = kv.Key;
+                int count = CountItem(inv, item);
+                int last = s_ammoSeen.TryGetValue(item, out var l) ? l : 0;
+                if (count > last) {
+                    int picked = count - last;
+                    API.LogInfo($"[CoopNet] got {picked} {(app.ropeway.gamemastering.Item.ID)item} ({CharName(1 - MyCharacter())}'s ammo), converting");
+                    inv.reduceSlot((app.ropeway.gamemastering.Item.ID)item, picked);
+                    ConvertAmmo(item, picked, inv);
+                    s_pickupsConverted++;
+                    count = CountItem(inv, item);
+                }
+                s_ammoSeen[item] = count;
+            }
+            var parts = new List<string>();
+            foreach (var kv in map) parts.Add($"{(app.ropeway.gamemastering.Item.ID)kv.Key} -> {(app.ropeway.gamemastering.Item.ID)kv.Value.to}");
+            s_pickupStatus = parts.Count == 0 ? "No ammo to convert (weapon table not read yet?)" : "Converting: " + string.Join(", ", parts);
+        } catch (Exception e) { s_pickupStatus = "Ammo convert failed: " + e.Message; }
     }
 
     // Same answer on both PCs for the same placed pickup.
@@ -3078,108 +3109,6 @@ public class CoopNet {
             key = (uint)((int)MathF.Round(pos.x * 10) * 73856093 ^ (int)MathF.Round(pos.y * 10) * 19349663 ^ (int)MathF.Round(pos.z * 10) * 83492791);
         }
         return key;
-    }
-    static bool GoesToPartner(uint key) {
-        key ^= key >> 16; key *= 0x45d9f3b; key ^= key >> 16; // mix so neighbouring ids still alternate fairly
-        return (key & 1) == 1;
-    }
-    static bool GoesToPartner(app.ropeway.item.ItemPositions ip) => GoesToPartner(PickupKey(ip));
-
-    // ---- pickup-time split (works for items the game already placed) ----
-    // createInitializeItem turned out not to run when areas load (the test stayed at 0), so instead:
-    // every half second, while connected, look at the ammo pickups in the scene. Each one is marked
-    // "lead" or "partner" from its GUID (same on both PCs). When a partner-marked pickup disappears
-    // and my stock of that ammo went up, those rounds become the partner gun's ammo, for whoever
-    // picked it up. Lead-marked pickups stay as they are.
-    class Pickup { public app.ropeway.item.ItemPositions Ip; public int Item; public bool Partner; public bool HadChild; }
-    static readonly Dictionary<uint, Pickup> s_pickups = new();
-    static readonly Dictionary<int, int> s_ammoSeen = new();
-    static long s_lastPickupScan, s_lastPickupFullScan;
-    static int s_pickupsPartner, s_pickupsLead, s_pickupsConverted;
-    static _System.Type s_itemPosType;
-    static string s_pickupStatus = "";
-
-    static void ScanPickups(long now) {
-        if (!s_splitAmmo || s_role == Role.None) { s_pickups.Clear(); s_ammoSeen.Clear(); return; }
-        if (now - s_lastPickupScan < 500) return;
-        s_lastPickupScan = now;
-        var inv = GetInventory();
-        if (inv == null) return;
-        var map = SplitMap();
-        try {
-            if (now - s_lastPickupFullScan > 3000) { // refresh the list (area loads add and remove pickups)
-                s_lastPickupFullScan = now;
-                s_itemPosType ??= app.ropeway.item.ItemPositions.REFType.GetRuntimeType().As<_System.Type>();
-                var found = via.SceneManager.CurrentScene.findComponents(s_itemPosType);
-                var alive = new HashSet<uint>();
-                int all = 0;
-                foreach (var c in found) {
-                    if (c == null) continue;
-                    all++;
-                    var ip = (c as IObject).As<app.ropeway.item.ItemPositions>();
-                    int item = (int)ip.InitializeItemId;
-                    if (!map.ContainsKey(item)) continue;
-                    uint key = PickupKey(ip);
-                    alive.Add(key);
-                    if (!s_pickups.ContainsKey(key) && !BadSpot(key)) {
-                        bool hc; try { hc = ip.hasChild(); } catch { MarkBadSpot(key); continue; }
-                        s_pickups[key] = new Pickup { Ip = ip, Item = item, Partner = GoesToPartner(key), HadChild = hc };
-                    }
-                }
-                foreach (var k in new List<uint>(s_pickups.Keys)) if (!alive.Contains(k)) s_pickups.Remove(k);
-                s_pickupsPartner = 0; s_pickupsLead = 0;
-                foreach (var pk in s_pickups.Values) { if (!pk.HadChild) continue; if (pk.Partner) s_pickupsPartner++; else s_pickupsLead++; }
-                s_pickupStatus = $"{all} item spots in the scene, {s_pickups.Count} hold paired ammo";
-            }
-            // which partner-marked pickups vanished since last look?
-            var gone = new List<int>();
-            var deadSpots = new List<uint>();
-            foreach (var kvp in s_pickups) {
-                var pk = kvp.Value;
-                bool has;
-                // a spot from an area that unloaded throws on every call (90,000 errors in one log), so drop it
-                try { has = pk.Ip.hasChild(); } catch { deadSpots.Add(kvp.Key); MarkBadSpot(kvp.Key); continue; }
-                if (pk.HadChild && !has) {
-                    API.LogInfo($"[CoopNet] pickup taken: {(app.ropeway.gamemastering.Item.ID)pk.Item} ({(pk.Partner ? "partner's" : "lead's")})");
-                    if (pk.Partner) gone.Add(pk.Item);
-                }
-                pk.HadChild = has;
-            }
-            foreach (var k in deadSpots) s_pickups.Remove(k);
-            foreach (var item in map.Keys) {
-                int count = CountItem(inv, item);
-                int last = s_ammoSeen.TryGetValue(item, out var l) ? l : count;
-                if (gone.Contains(item) && count > last) {
-                    int picked = count - last;
-                    if (s_expectedAmmo.TryGetValue(item, out int gift)) { int g = Math.Min(gift, picked); picked -= g; s_expectedAmmo[item] = gift - g; }
-                    if (picked > 0) {
-                        inv.reduceSlot((app.ropeway.gamemastering.Item.ID)item, picked);
-                        ConvertAmmo(item, picked, inv);
-                        s_pickupsConverted++;
-                        count = CountItem(inv, item);
-                    }
-                }
-                s_ammoSeen[item] = count;
-            }
-        } catch (Exception e) { s_pickupStatus = "Pickup scan failed: " + e.Message; }
-    }
-
-    [MethodHook(typeof(app.ropeway.item.ItemPositions), nameof(app.ropeway.item.ItemPositions.createInitializeItem), MethodHookType.Pre, false)]
-    static PreHookResult OnCreateWorldItem(Span<ulong> args) {
-        try {
-            if (!s_splitAmmo || s_role == Role.None || args.Length < 2) return PreHookResult.Continue;
-            var mo = ManagedObject.ToManagedObject(args[1]);
-            if (mo == null) return PreHookResult.Continue;
-            var ip = (mo as IObject).As<app.ropeway.item.ItemPositions>();
-            int item = (int)ip.InitializeItemId;
-            if (!SplitMap().TryGetValue(item, out var to)) return PreHookResult.Continue;
-            if (!GoesToPartner(ip)) { s_splitKept++; return PreHookResult.Continue; }
-            int count = ip.InitializeCount;
-            ip.InitializeItemId = (app.ropeway.gamemastering.Item.ID)to.to;
-            ip.InitializeCount = Math.Max(1, (int)MathF.Round(count * to.ratio));
-            s_splitDone++;
-        } catch (Exception e) { API.LogError("[CoopNet] ammo split failed: " + e.Message); }
-        return PreHookResult.Continue;
     }
 
     // ---------------- world item sync (step 7) ----------------
@@ -3596,8 +3525,8 @@ public class CoopNet {
                 case 3: s_testStatus = SpawnPickup(s_testItemId, s_testCount); break;
                 case 4: { int shells = BulletItemForWeapon(11); s_testStatus = shells == 0 ? "Couldn't find the shotgun shell item" : SpawnPickup(shells, 5); break; }
                 case 6: ScanItemNames(); break;
-                case 7: { // what picking up a partner-marked shell box does, without a world object
-                    int shells = BulletItemForWeapon(11);
+                case 7: { // what picking up the other character's ammo does, without a world object
+                    int shells = BulletItemForWeapon(MyCharacter() == Claire ? 11 : 21);
                     var inv = GetInventory();
                     if (shells == 0 || inv == null) { s_testStatus = "No shotgun shell item or no inventory"; break; }
                     int got = AddItem(shells, 5);
@@ -3605,7 +3534,7 @@ public class CoopNet {
                     inv.reduceSlot((app.ropeway.gamemastering.Item.ID)shells, got);
                     ConvertAmmo(shells, got, inv);
                     s_pickupsConverted++;
-                    s_testStatus = $"Simulated picking up {got} partner-marked shells";
+                    s_testStatus = $"Simulated picking up {got} of {CharName(1 - MyCharacter())}'s ammo";
                     break;
                 }
                 case 5: NotePartnerKey(s_testItemId, 1); s_testStatus = $"P2 now 'holds' {DescribeItem(s_testItemId, 0)} (for the disconnect test)"; break;
@@ -3700,7 +3629,7 @@ public class CoopNet {
         ImGui.SameLine(); if (ImGui.Button("Add to item box")) s_testAction = 2;
         // "Drop in front of me" (action 3) is hidden for the same reason.
         // "Drop shells in front of me" (action 4) is hidden: moved boxes ended up floating ~20 m away and couldn't be picked up.
-        if (ImGui.Button("Simulate picking up a partner-marked shell box")) s_testAction = 7;
+        if (ImGui.Button("Simulate picking up the other character's ammo")) s_testAction = 7;
         if (ImGui.Button("Pretend P2 picked up this item (key item test)")) s_testAction = 5;
         ImGui.TextWrapped("Ids: 1-39 are ammo-type items, 40-66 healing and crafting, 67 and up key items (names show as the game's internal codes until added).");
         if (s_testStatus.Length > 0) ImGui.TextWrapped(s_testStatus);
@@ -4614,8 +4543,8 @@ public class CoopNet {
         int scen = ScenarioCharacter();
         ImGui.Text($"Campaign: {CharName(scen)}.  You play: {CharName(MyCharacter())}.  Partner looks like: {CharName(s_remoteAppearanceType)}");
         ImGui.Checkbox("I play the partner character (on automatically when you Join)", ref s_playAsPartner);
-        ImGui.Checkbox("Split ammo pickups: every other one is the partner's ammo (both PCs need this on)", ref s_splitAmmo);
-        ImGui.Text($"Loaded ammo pickups: {s_pickupsPartner} marked for the partner, {s_pickupsLead} for the lead. Partner pickups you've taken: {s_pickupsConverted}");
+        ImGui.Checkbox("Ammo for the other character's guns turns into ammo for yours", ref s_convertAmmo);
+        ImGui.Text($"Ammo pickups converted: {s_pickupsConverted}");
         if (s_pickupStatus.Length > 0) ImGui.Text(s_pickupStatus);
         if (s_charStatus.Length > 0) ImGui.Text(s_charStatus);
         ImGui.Text("Counterpart guns:");
