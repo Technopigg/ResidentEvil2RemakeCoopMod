@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 17; // 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate; 16: revive carries position; 17: save sync
+    const int ProtocolVersion = 18; // 18: doors + partner gun; 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate; 16: revive carries position; 17: save sync
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -72,7 +72,8 @@ public class CoopNet {
     static bool s_showMarker = true;
     static bool s_columnMajor = true;     // verified in game 2026-12-13; untick if the marker is misplaced
     static float s_smX, s_smY, s_smZ;     // smoothed remote position
-    static float s_smYaw;                 // smoothed remote facing (radians)
+    static float s_smYaw;
+    static long s_grabSnapUntil;          // a zombie P2 is fighting is right on them: place the body exactly                 // smoothed remote facing (radians)
     static bool s_smValid;
     static long s_lastUpdateMs;
     static bool s_markerOnScreen;
@@ -132,7 +133,7 @@ public class CoopNet {
         if (!s_remoteHasPlayer) { s_smValid = false; return; }
         float tx = s_remoteX, ty = s_remoteY, tz = s_remoteZ;
         float dx = tx - s_smX, dy = ty - s_smY, dz = tz - s_smZ;
-        if (!s_smValid || dx * dx + dy * dy + dz * dz > 25f || s_lastUpdateMs < s_snapGhostUntil) { // first sample, a jump over 5 m, or just revived: snap
+        if (!s_smValid || dx * dx + dy * dy + dz * dz > 25f || s_lastUpdateMs < s_snapGhostUntil || s_lastUpdateMs < s_grabSnapUntil) { // first sample, a jump over 5 m, or just revived: snap
             s_smX = tx; s_smY = ty; s_smZ = tz; s_smYaw = s_remoteYaw; s_smValid = true; return;
         }
         float a = 1f - MathF.Exp(-dt * 15f);
@@ -614,6 +615,7 @@ public class CoopNet {
     // Destroys every body this plugin spawned, not only the current one. Earlier versions only
     // removed the last body, which left orphans such as a floating flashlight from test spawns.
     static void DespawnGhost() {
+        DestroyGhostWeapon();
         foreach (var go in s_spawned) {
             try { via.GameObject.destroy(go); } catch { }
         }
@@ -638,6 +640,7 @@ public class CoopNet {
             rot.x = 0f; rot.y = MathF.Sin(h); rot.z = 0f; rot.w = MathF.Cos(h);
             t.Rotation = rot;
             try { ApplyRemoteMotion(); } catch (Exception e) { s_animStatus = "Anim error: " + e.Message; }
+            try { UpdateGhostExtras(s_clock.ElapsedMilliseconds); } catch (Exception e) { s_weaponStatus = "Body extras error: " + e.Message; }
         } catch {
             s_ghost = null; // destroyed by the game, e.g. on an area change
             s_ghostStatus = "Body was removed by the game (area change?)";
@@ -716,9 +719,11 @@ public class CoopNet {
             if (layer == null) continue;
             if (layer.MotionBankID != want.Bank || layer.MotionID != want.Motion) {
                 if (motion.findMotionBank(want.Bank) == null) { missing++; s_missingBank = want.Bank; continue; }
-                layer.changeMotion(want.Bank, want.Motion, want.Frame);
-            } else if (MathF.Abs(layer.Frame - want.Frame) > 6f) {
-                layer.Frame = want.Frame; // resync when more than 6 frames off
+                // blend into the new motion over a few frames instead of snapping (the snaps looked janky)
+                if (s_blendFrames > 0) layer.changeMotion(want.Bank, want.Motion, want.Frame, s_blendFrames, via.motion.InterpolationMode.CrossFade, via.motion.InterpolationCurve.Smooth);
+                else layer.changeMotion(want.Bank, want.Motion, want.Frame);
+            } else if (MathF.Abs(layer.Frame - want.Frame) > s_resyncFrames && !(want.Speed > 0f && layer.Frame > want.Frame && layer.Frame - want.Frame < s_resyncFrames * 3f)) {
+                layer.Frame = want.Frame; // resync when well off (a body running a little ahead of a 50 ms old packet is fine)
             }
             layer.Speed = want.Speed;
             applied++;
@@ -728,6 +733,198 @@ public class CoopNet {
         if (missing > 0 && nowB >= s_nextBorrow) { s_nextBorrow = nowB + 2000; s_borrowedBanks = true; BorrowBanks(); return; }
         s_animStatus = $"Anim: {applied}/{n} layers synced" + (missing > 0 ? $", {missing} need bank {s_missingBank} which this body lacks" : "")
                      + $"  (body has {ghostLayers} layers)";
+    }
+
+
+    // ---------------- the partner's gun, flashlight and colliders (body extras) ----------------
+    // Gun: the partner sends the weapon type they have equipped. The body gets its own copy of that
+    // weapon's prefab (EquipmentManager.PrefabInfoList), with the weapon's scripts and colliders off,
+    // parented to the same hand joint my own gun hangs from, at my gun's local offset.
+    // Flashlight: the body's own flashlight piece floats; it is attached to the joint my flashlight uses.
+    // Colliders: everything that can collide or be hit on the body is switched off, so it no longer
+    // blocks aiming or shots beside it (enemies near the partner are fought on the partner's PC anyway).
+    static int s_localWeaponType, s_remoteWeaponType;
+    static via.GameObject s_ghostWeapon, s_ghostWeaponOwner;
+    static int s_ghostWeaponType;
+    static string s_weaponJoint;
+    static int s_weaponLocalFor = -1;
+    static float s_wpx, s_wpy, s_wpz, s_wqx, s_wqy, s_wqz, s_wqw = 1f;
+    static long s_nextWeaponRead, s_nextWeaponTry, s_nextExtrasSweep;
+    static string s_weaponStatus = "", s_extrasStatus = "";
+    static bool s_showPartnerGun = true, s_ghostNoColliders = true, s_hierarchyDumped;
+    static float s_blendFrames = 8f, s_resyncFrames = 8f;
+    static readonly HashSet<string> s_disabledTypes = new();
+
+    static void ReadLocalWeapon(via.GameObject player) {
+        long now = s_clock.ElapsedMilliseconds;
+        if (now < s_nextWeaponRead) return;
+        s_nextWeaponRead = now + 250;
+        try {
+            var em = API.GetManagedSingletonT<app.ropeway.EquipmentManager>();
+            if (em == null) return;
+            int wt = (int)em.CurrentWeaponType;
+            s_localWeaponType = wt > 0 && wt < 1000 ? wt : 0;
+            var w = em.getMainWeapon();
+            if (w == null) return;
+            var t = w.Transform;
+            string joint = t.ParentJoint;
+            if (!string.IsNullOrEmpty(joint) && joint != s_weaponJoint) { s_weaponJoint = joint; API.LogInfo($"[CoopNet] my gun hangs from joint '{joint}' (parent {t.Parent?.GameObject?.Name})"); }
+            var lp = t.LocalPosition; var lq = t.LocalRotation;
+            s_wpx = lp.x; s_wpy = lp.y; s_wpz = lp.z; s_wqx = lq.x; s_wqy = lq.y; s_wqz = lq.z; s_wqw = lq.w;
+            s_weaponLocalFor = s_localWeaponType;
+        } catch { }
+    }
+
+    static void DestroyGhostWeapon() {
+        var w = s_ghostWeapon; s_ghostWeapon = null; s_ghostWeaponType = 0;
+        if (w == null) return;
+        try { if (s_ghostWeaponOwner != null && s_ghostWeaponOwner == s_ghost) via.GameObject.destroy(w); } catch { }
+        s_ghostWeaponOwner = null;
+    }
+
+    static void UpdateGhostExtras(long now) {
+        if (s_ghost == null) return;
+        if (s_ghostWeaponOwner != null && s_ghostWeaponOwner != s_ghost) { s_ghostWeapon = null; s_ghostWeaponOwner = null; } // went with an old body
+        // gun
+        int want = s_showPartnerGun && !s_partnerDowned && !s_partnerOut ? s_remoteWeaponType : 0;
+        if (s_ghostWeapon != null && want != s_ghostWeaponType) DestroyGhostWeapon();
+        if (s_ghostWeapon == null && want > 0 && now >= s_nextWeaponTry) { s_nextWeaponTry = now + 2000; SpawnGhostWeapon(want); }
+        if (s_ghostWeapon != null) { try { bool show = !s_ghostHiddenForCutscene; if (s_ghostWeapon.DrawSelf != show) s_ghostWeapon.DrawSelf = show; } catch { s_ghostWeapon = null; } }
+        // colliders and the flashlight: costume parts arrive late, so sweep now and then
+        if (now >= s_nextExtrasSweep) {
+            s_nextExtrasSweep = now + 3000;
+            if (s_ghostNoColliders) SweepGhost();
+            AttachGhostFlashlight();
+            if (!s_hierarchyDumped) { s_hierarchyDumped = true; DumpHierarchies(); }
+        }
+    }
+
+    static void SpawnGhostWeapon(int type) {
+        try {
+            var em = API.GetManagedSingletonT<app.ropeway.EquipmentManager>();
+            var list = em?.PrefabInfoList;
+            if (list == null) { s_weaponStatus = "No weapon list"; return; }
+            app.ropeway.WeaponPrefabInfo info = null;
+            for (int i = 0; i < list.Count; i++) { var x = list[i]; if (x != null && (int)x.Type == type) { info = x; break; } }
+            if (info == null) { s_weaponStatus = $"No prefab for weapon {(app.ropeway.EquipmentDefine.WeaponType)type}"; return; }
+            var pf = (info as IObject).As<app.ropeway.PrefabInfo>().Prefab;
+            if (pf == null) { s_weaponStatus = "Weapon prefab missing"; return; }
+            if (!pf.Ready) {
+                (info as IObject).As<app.ropeway.PrefabInfo>().load();
+                s_weaponStatus = $"Loading {(app.ropeway.EquipmentDefine.WeaponType)type}";
+                return;
+            }
+            var gp = s_ghost.Transform.Position;
+            var go = pf.instantiate(Vec(gp.x, gp.y + 1f, gp.z));
+            if (go == null) { s_weaponStatus = "Weapon instantiate returned null"; return; }
+            go.Name = "CoopGhostWeapon";
+            int off = DisableLogic(go, true);
+            var t = go.Transform;
+            t.setParent(s_ghost.Transform, false);
+            if (!string.IsNullOrEmpty(s_weaponJoint)) t.ParentJoint = s_weaponJoint;
+            if (s_weaponLocalFor == type) {
+                t.LocalPosition = Vec(s_wpx, s_wpy, s_wpz);
+                var q = t.LocalRotation; q.x = s_wqx; q.y = s_wqy; q.z = s_wqz; q.w = s_wqw; t.LocalRotation = q;
+            } else {
+                t.LocalPosition = Vec(0f, 0f, 0f);
+                var q = t.LocalRotation; q.x = 0f; q.y = 0f; q.z = 0f; q.w = 1f; t.LocalRotation = q;
+            }
+            s_ghostWeapon = go; s_ghostWeaponOwner = s_ghost; s_ghostWeaponType = type;
+            s_weaponStatus = $"Partner holds {(app.ropeway.EquipmentDefine.WeaponType)type} (joint '{s_weaponJoint ?? "none yet"}', {off} scripts/colliders off)";
+            API.LogInfo("[CoopNet] " + s_weaponStatus);
+        } catch (Exception e) { s_weaponStatus = "Partner gun failed: " + e.Message; API.LogInfo("[CoopNet] " + s_weaponStatus); }
+    }
+
+    // Visit a GameObject and everything under it.
+    static void ForEachDescendant(via.GameObject root, Action<via.GameObject, int> visit, int depth = 0) {
+        if (root == null || depth > 12) return;
+        visit(root, depth);
+        try {
+            var c = root.Transform.Child;
+            int guard = 0;
+            while (c != null && guard++ < 200) { ForEachDescendant(c.GameObject, visit, depth + 1); c = c.Next; }
+        } catch { }
+    }
+
+    static bool IsColliderType(string n) => n.Contains("Collider") || n.Contains("HitController") || n.Contains("physics.") || n.Contains("Lockon") || n.Contains("AimTarget") || n.Contains("Terrain");
+
+    // Switch off scripts (app.*) and colliders on an object we spawned for show only. Renderers, motion
+    // and transforms stay. Returns how many components were switched off.
+    static int DisableLogic(via.GameObject root, bool scriptsToo) {
+        int n = 0;
+        ForEachDescendant(root, (go, d) => {
+            try {
+                foreach (var c in go.Components) {
+                    if (c == null) continue;
+                    var io = c as IObject; var td = io?.GetTypeDefinition(); if (td == null) continue;
+                    string name = td.FullName ?? "";
+                    bool off = IsColliderType(name) || (scriptsToo && name.StartsWith("app.") && td.IsDerivedFrom(via.Behavior.REFType));
+                    if (!off) continue;
+                    try {
+                        bool on = (bool)io.Call("get_Enabled", new object[0]);
+                        if (on) { io.Call("set_Enabled", new object[] { false }); n++; if (s_disabledTypes.Add(name)) API.LogInfo("[CoopNet] body extras: switched off " + name + " on " + go.Name); }
+                    } catch { }
+                }
+            } catch { }
+        });
+        return n;
+    }
+
+    static void SweepGhost() {
+        int n = DisableLogic(s_ghost, false);
+        if (n > 0) s_extrasStatus = $"Switched off {n} colliders on P2's body (so it doesn't block your aim)";
+    }
+
+    // Attach the body's flashlight piece(s) like mine: same parent joint and local offset, light on.
+    static void AttachGhostFlashlight() {
+        try {
+            var me = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
+            if (me == null || s_ghost == null) return;
+            var mine = new Dictionary<string, via.GameObject>();
+            ForEachDescendant(me, (go, d) => { try { string nm = go.Name ?? ""; if (nm.IndexOf("light", StringComparison.OrdinalIgnoreCase) >= 0 && !mine.ContainsKey(nm)) mine[nm] = go; } catch { } });
+            int fixedN = 0;
+            ForEachDescendant(s_ghost, (go, d) => {
+                try {
+                    string nm = go.Name ?? "";
+                    if (nm.IndexOf("light", StringComparison.OrdinalIgnoreCase) < 0 || !mine.TryGetValue(nm, out var src)) return;
+                    var st = src.Transform; var gt = go.Transform;
+                    if (gt.ParentJoint != st.ParentJoint) gt.ParentJoint = st.ParentJoint;
+                    var lp = st.LocalPosition; gt.LocalPosition = Vec(lp.x, lp.y, lp.z);
+                    var sq = st.LocalRotation; var q = gt.LocalRotation; q.x = sq.x; q.y = sq.y; q.z = sq.z; q.w = sq.w; gt.LocalRotation = q;
+                    // light components: copy on/off from mine
+                    var srcLights = new Dictionary<string, bool>();
+                    foreach (var c in src.Components) { var io = c as IObject; var n = io?.GetTypeDefinition()?.FullName ?? ""; if (n.Contains("Light")) try { srcLights[n] = (bool)io.Call("get_Enabled", new object[0]); } catch { } }
+                    foreach (var c in go.Components) { var io = c as IObject; var n = io?.GetTypeDefinition()?.FullName ?? ""; if (srcLights.TryGetValue(n, out bool on)) try { io.Call("set_Enabled", new object[] { on }); } catch { } }
+                    fixedN++;
+                } catch { }
+            });
+            string st2 = $"Flashlight: {fixedN} piece(s) attached like yours ({mine.Count} on you)";
+            if (st2 != s_flashStatus) { s_flashStatus = st2; API.LogInfo("[CoopNet] " + st2); }
+        } catch (Exception e) { s_flashStatus = "Flashlight attach failed: " + e.Message; }
+    }
+    static string s_flashStatus = "";
+
+    // One-time dump of my player's and the body's object trees, to see what hangs where.
+    static void DumpHierarchies() {
+        try {
+            var sb = new System.Text.StringBuilder();
+            void Dump(string title, via.GameObject root) {
+                sb.AppendLine("== " + title);
+                ForEachDescendant(root, (go, d) => {
+                    string joint = ""; try { joint = go.Transform.ParentJoint; } catch { }
+                    var types = new List<string>();
+                    try { foreach (var c in go.Components) { var n = (c as IObject)?.GetTypeDefinition()?.FullName; if (n != null) types.Add(n); } } catch { }
+                    sb.AppendLine(new string(' ', d * 2) + go.Name + (string.IsNullOrEmpty(joint) ? "" : $"  @{joint}") + "  [" + string.Join(", ", types) + "]");
+                });
+            }
+            Dump("my player", API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
+            Dump("P2's body", s_ghost);
+            try { Dump("my gun", API.GetManagedSingletonT<app.ropeway.EquipmentManager>()?.getMainWeapon()); } catch { }
+            string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RE2Coop");
+            System.IO.Directory.CreateDirectory(dir);
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "hierarchy.txt"), sb.ToString());
+            API.LogInfo("[CoopNet] wrote object trees to " + System.IO.Path.Combine(dir, "hierarchy.txt"));
+        } catch (Exception e) { API.LogInfo("[CoopNet] hierarchy dump failed: " + e.Message); }
     }
 
     static void ReadLocalPlayer() {
@@ -740,6 +937,7 @@ public class CoopNet {
             s_localYaw = YawFromQuat(q.x, q.y, q.z, q.w);
             s_localHasPlayer = true;
             ReadLocalMotion(player);
+            ReadLocalWeapon(player);
         } catch {
             s_localHasPlayer = false;
         }
@@ -776,6 +974,8 @@ public class CoopNet {
         DrawFlagUI();
         DrawEnemyUI();
         DrawCutsceneUI();
+        DrawDoorUI();
+        DrawBodyExtrasUI();
         DrawDownedUI();
         DrawTestToolsUI();
         DrawItemsUI();
@@ -907,6 +1107,7 @@ public class CoopNet {
         }
         w.Write(s_localMainBullet);
         w.Write(s_appearanceType); w.Write(s_appearanceCostume);
+        w.Write(s_localWeaponType);
     });
 
     static void Send(IPEndPoint to, Action<BinaryWriter> build) {
@@ -1015,6 +1216,7 @@ public class CoopNet {
                 }
                 s_remoteMainBullet = r.ReadInt32();
                 s_remoteAppearanceType = r.ReadInt32(); s_remoteAppearanceCostume = r.ReadInt32();
+                s_remoteWeaponType = r.BaseStream.Length - r.BaseStream.Position >= 4 ? r.ReadInt32() : 0;
                 break;
             }
             case MsgReliable: HandleReliable(r, from); break;
@@ -1042,7 +1244,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1392,6 +1594,13 @@ public class CoopNet {
             case EvNotice:
                 Toast(r.ReadString());
                 break;
+            case EvDoor: {
+                byte kind = r.ReadByte(); string name = r.ReadString();
+                float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle();
+                bool en = r.ReadBoolean(); int side = r.ReadInt32(); bool full = r.ReadBoolean();
+                PartnerDoor(kind, name, x, y, z, en, side, full);
+                break;
+            }
             case EvSave: {
                 byte what = r.ReadByte();
                 if (what == 0 && s_role == Role.Guest) s_syncSaveRequested = true;
@@ -3658,7 +3867,13 @@ public class CoopNet {
                     var p = t.Position;
                     float dx = e.X - p.x, dy = e.Y - p.y, dz = e.Z - p.z;
                     float limit = puppet ? 0.25f : 1.5f;
-                    if (dx * dx + dy * dy + dz * dz > limit * limit) {
+                    // a puppet takes the owner's position and facing every packet (grabs and bites only line
+                    // up with P2's body when the zombie faces exactly the same way)
+                    if (puppet) {
+                        float gx = e.X - s_remoteX, gz = e.Z - s_remoteZ;
+                        if (gx * gx + gz * gz < 1.3f * 1.3f) s_grabSnapUntil = s_clock.ElapsedMilliseconds + 400; // close to P2: keep P2's body unsmoothed too
+                    }
+                    if (puppet || dx * dx + dy * dy + dz * dz > limit * limit) {
                         t.Position = Vec(e.X, e.Y, e.Z);
                         var rot = t.Rotation; float h = e.Yaw * 0.5f;
                         rot.x = 0f; rot.y = MathF.Sin(h); rot.z = 0f; rot.w = MathF.Cos(h);
@@ -3983,6 +4198,178 @@ public class CoopNet {
         } else s_ghostHiddenForCutscene = false;
     }
 
+
+    // ---------------- doors (both games) ----------------
+    // Push-open: GimmickDoorBase.setPeeked(enable, side, opener, fullOpened) runs when someone pushes a
+    // door open or lets it close. Mine is sent; P2's is replayed on my copy of the door, as if an enemy
+    // pushed it, so it swings open here too. Unlock with a key: GimmickDoorBase.onUnlock runs; it is sent
+    // and replayed. Doors are matched by object name and position. An unlock for a door that isn't
+    // loaded here yet waits until it is. Fallback: "Unlock the nearest locked door" in the menu.
+    static bool s_syncDoors = true, s_replayingDoor;
+    static readonly Dictionary<string, (bool en, int side, bool full)> s_doorSent = new();
+    static readonly Dictionary<string, (float x, float y, float z)> s_pendingUnlocks = new();
+    static readonly List<(byte kind, string name, float x, float y, float z, bool en, int side, bool full)> s_doorIn = new();
+    static string s_doorStatus = "";
+    static int s_doorsOut, s_doorsIn;
+    static volatile bool s_unlockNearestRequested;
+    static long s_nextPendingDoorCheck;
+
+    static string DoorKey(via.GameObject go, out float x, out float y, out float z) {
+        var p = go.Transform.Position; x = p.x; y = p.y; z = p.z;
+        return go.Name ?? "";
+    }
+
+    [MethodHook(typeof(app.ropeway.gimmick.action.GimmickDoorBase), nameof(app.ropeway.gimmick.action.GimmickDoorBase.setPeeked), MethodHookType.Pre, false)]
+    static PreHookResult OnDoorPeeked(Span<ulong> args) {
+        try {
+            if (s_unloaded || s_replayingDoor || !s_syncDoors || s_role == Role.None || !s_remoteHasPlayer || args.Length < 6) return PreHookResult.Continue;
+            if (!ManagedObject.IsManagedObject(args[1])) return PreHookResult.Continue;
+            var door = ManagedObject.ToManagedObject(args[1]).As<app.ropeway.gimmick.action.GimmickDoorBase>();
+            var go = (door as IObject).As<via.Component>().GameObject;
+            string key = DoorKey(go, out float x, out float y, out float z);
+            float dx = x - s_localX, dz = z - s_localZ;
+            if (dx * dx + dz * dz > 6f * 6f) return PreHookResult.Continue; // only doors I'm at
+            bool en = (args[2] & 1) != 0; int side = (int)(args[3] & 0xFFFFFFFF); int opener = (int)(args[4] & 0xFFFFFFFF); bool full = (args[5] & 1) != 0;
+            if (opener != 1) return PreHookResult.Continue; // only my own pushes (enemies are synced on their own)
+            var st = (en, side, full);
+            if (s_doorSent.TryGetValue(key, out var last) && last == st) return PreHookResult.Continue;
+            s_doorSent[key] = st;
+            SendEvent(EvDoor, w => { w.Write((byte)1); w.Write(key); w.Write(x); w.Write(y); w.Write(z); w.Write(en); w.Write(side); w.Write(full); });
+            s_doorsOut++;
+            API.LogInfo($"[CoopNet] door {key}: pushed {(en ? "open" : "shut")} (side {side}, full {full}); told P2");
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.gimmick.action.GimmickDoorBase), nameof(app.ropeway.gimmick.action.GimmickDoorBase.onUnlock), MethodHookType.Pre, false)]
+    static PreHookResult OnDoorUnlock(Span<ulong> args) {
+        try {
+            if (s_unloaded || s_replayingDoor || !s_syncDoors || s_role == Role.None || args.Length < 2) return PreHookResult.Continue;
+            if (!ManagedObject.IsManagedObject(args[1])) return PreHookResult.Continue;
+            var door = ManagedObject.ToManagedObject(args[1]).As<app.ropeway.gimmick.action.GimmickDoorBase>();
+            var go = (door as IObject).As<via.Component>().GameObject;
+            string key = DoorKey(go, out float x, out float y, out float z);
+            float dx = x - s_localX, dz = z - s_localZ;
+            if (dx * dx + dz * dz > 6f * 6f) return PreHookResult.Continue; // not me at this door (area load restoring state)
+            SendEvent(EvDoor, w => { w.Write((byte)0); w.Write(key); w.Write(x); w.Write(y); w.Write(z); w.Write(true); w.Write(0); w.Write(false); });
+            s_doorsOut++;
+            API.LogInfo($"[CoopNet] door {key}: unlocked here; told P2");
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    static void PartnerDoor(byte kind, string name, float x, float y, float z, bool en, int side, bool full) {
+        lock (s_doorIn) s_doorIn.Add((kind, name, x, y, z, en, side, full)); // applied on the game thread in UpdateDoors
+    }
+
+    static List<app.ropeway.gimmick.action.GimmickDoorBase> FindDoors() {
+        var found = new List<app.ropeway.gimmick.action.GimmickDoorBase>();
+        var seen = new HashSet<ulong>();
+        foreach (var td in new[] { app.ropeway.gimmick.action.GimmickDoor.REFType, app.ropeway.gimmick.action.GimmickDoubleDoor.REFType, app.ropeway.gimmick.action.GimmickDoorBase.REFType }) {
+            try {
+                var arr = via.SceneManager.CurrentScene.findComponents(td.GetRuntimeType().As<_System.Type>());
+                foreach (var c in arr) {
+                    if (c == null) continue;
+                    var io = c as IObject; if (!seen.Add(io.GetAddress())) continue;
+                    found.Add(io.As<app.ropeway.gimmick.action.GimmickDoorBase>());
+                }
+            } catch { }
+        }
+        return found;
+    }
+
+    static app.ropeway.gimmick.action.GimmickDoorBase FindDoor(string name, float x, float y, float z) {
+        app.ropeway.gimmick.action.GimmickDoorBase best = null; float bestD = 2.5f * 2.5f;
+        foreach (var d in FindDoors()) {
+            try {
+                var go = (d as IObject).As<via.Component>().GameObject;
+                if ((go.Name ?? "") != name) continue;
+                var p = go.Transform.Position; float dx = p.x - x, dy = p.y - y, dz = p.z - z, dd = dx * dx + dy * dy + dz * dz;
+                if (dd < bestD) { bestD = dd; best = d; }
+            } catch { }
+        }
+        return best;
+    }
+
+    static bool TryUnlock(app.ropeway.gimmick.action.GimmickDoorBase door, string label) {
+        bool before = true, after = true;
+        try { before = door.checkLocked(); } catch { }
+        s_replayingDoor = true;
+        try { door.onUnlock(); } catch (Exception e) { API.LogInfo($"[CoopNet] door {label}: unlock failed: {e.Message}"); }
+        finally { s_replayingDoor = false; }
+        try { after = door.checkLocked(); } catch { }
+        API.LogInfo($"[CoopNet] door {label}: unlock replayed, locked {before} -> {after}");
+        return !after;
+    }
+
+    static void UpdateDoors(long now) {
+        List<(byte kind, string name, float x, float y, float z, bool en, int side, bool full)> batch = null;
+        lock (s_doorIn) { if (s_doorIn.Count > 0) { batch = new(s_doorIn); s_doorIn.Clear(); } }
+        if (batch != null) {
+            foreach (var e in batch) {
+                s_doorsIn++;
+                var door = FindDoor(e.name, e.x, e.y, e.z);
+                if (e.kind == 0) {
+                    if (door == null) { s_pendingUnlocks[e.name] = (e.x, e.y, e.z); s_doorStatus = $"P2 unlocked {e.name}; it unlocks here when you get there"; continue; }
+                    bool ok = TryUnlock(door, e.name);
+                    s_doorStatus = ok ? $"P2 unlocked {e.name}: unlocked here too" : $"P2 unlocked {e.name}, but it still reads locked here: try 'Unlock the nearest locked door' there";
+                    if (!ok) Toast("P2 unlocked a door. If it's still locked for you, use 'Unlock the nearest locked door' in the mod menu");
+                } else if (door != null) {
+                    s_replayingDoor = true;
+                    try { door.setPeeked(e.en, (app.ropeway.gimmick.action.GimmickDoorBase.SideType)e.side, app.ropeway.gimmick.action.GimmickDoorBase.OpenerType.ENEMY, e.full); s_doorStatus = $"P2 pushed {e.name} {(e.en ? "open" : "shut")}"; }
+                    catch (Exception ex) { s_doorStatus = "Door push replay failed: " + ex.Message; API.LogInfo("[CoopNet] " + s_doorStatus); }
+                    finally { s_replayingDoor = false; }
+                }
+            }
+        }
+        if (s_pendingUnlocks.Count > 0 && now >= s_nextPendingDoorCheck) {
+            s_nextPendingDoorCheck = now + 2000;
+            foreach (var kv in new List<KeyValuePair<string, (float x, float y, float z)>>(s_pendingUnlocks)) {
+                var door = FindDoor(kv.Key, kv.Value.x, kv.Value.y, kv.Value.z);
+                if (door == null) continue;
+                s_pendingUnlocks.Remove(kv.Key);
+                TryUnlock(door, kv.Key);
+            }
+        }
+        if (s_unlockNearestRequested) {
+            s_unlockNearestRequested = false;
+            app.ropeway.gimmick.action.GimmickDoorBase best = null; float bestD = 4f * 4f; string bn = "";
+            foreach (var d in FindDoors()) {
+                try {
+                    var go = (d as IObject).As<via.Component>().GameObject; var p = go.Transform.Position;
+                    float dx = p.x - s_localX, dz = p.z - s_localZ, dd = dx * dx + dz * dz;
+                    bool locked = true; try { locked = d.checkLocked(); } catch { }
+                    if (locked && dd < bestD) { bestD = dd; best = d; bn = go.Name; }
+                } catch { }
+            }
+            if (best == null) Toast("No locked door within 4 m");
+            else Toast(TryUnlock(best, bn) ? "Door unlocked" : "Tried, but the door still reads locked (see log)");
+        }
+    }
+
+    static void DrawDoorUI() {
+        if (!ImGui.TreeNode("Doors")) return;
+        ImGui.Checkbox("Sync doors (push-open and key unlocks)", ref s_syncDoors);
+        ImGui.Text($"Door events sent {s_doorsOut}, received {s_doorsIn}, unlocks waiting {s_pendingUnlocks.Count}");
+        if (s_doorStatus.Length > 0) ImGui.TextWrapped(s_doorStatus);
+        if (ImGui.Button("Unlock the nearest locked door (fallback)")) s_unlockNearestRequested = true;
+        ImGui.TreePop();
+    }
+
+    static void DrawBodyExtrasUI() {
+        if (!ImGui.TreeNode("P2's body: gun, flashlight, colliders, smoothing")) return;
+        ImGui.Checkbox("Show P2's gun", ref s_showPartnerGun);
+        ImGui.Checkbox("Switch off colliders on P2's body (stops it blocking your aim)", ref s_ghostNoColliders);
+        ImGui.SliderFloat("Blend between motions (frames)", ref s_blendFrames, 0f, 20f);
+        ImGui.SliderFloat("Resync when this many frames off", ref s_resyncFrames, 2f, 30f);
+        ImGui.Text($"P2's weapon: {(app.ropeway.EquipmentDefine.WeaponType)s_remoteWeaponType}, mine: {(app.ropeway.EquipmentDefine.WeaponType)s_localWeaponType}");
+        if (s_weaponStatus.Length > 0) ImGui.TextWrapped(s_weaponStatus);
+        if (s_flashStatus.Length > 0) ImGui.TextWrapped(s_flashStatus);
+        if (s_extrasStatus.Length > 0) ImGui.TextWrapped(s_extrasStatus);
+        if (ImGui.Button("Write object trees to RE2Coop\\hierarchy.txt")) s_hierarchyDumped = false;
+        ImGui.TreePop();
+    }
+
     static void DrawCutsceneUI() {
         if (!ImGui.TreeNode("Cutscenes and teleport (step 10)")) return;
         ImGui.Checkbox("Tell P2 when a cutscene starts (they can press F7 to join)", ref s_cutsceneNotify);
@@ -4019,6 +4406,7 @@ public class CoopNet {
         ScanWorldItems(now);
         UpdateEnemies(now);
         UpdateCutscenes(now);
+        UpdateDoors(now);
         UpdateSaves(now);
         if (s_menuPauseLog != null) { API.LogInfo("[CoopNet] " + s_menuPauseLog); s_menuPauseLog = null; }
         if (s_openTradeBoxRequested) { s_openTradeBoxRequested = false; OpenTradeBox(); }

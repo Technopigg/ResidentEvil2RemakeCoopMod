@@ -16,7 +16,7 @@ Your friend doesn't need Rider. On each PC:
 5. Start the game and press **Insert**. You should see a **Co-op Net** section.
 
 Both PCs must run the same version of `CoopNet.cs`: take it from the same commit of `main` (the host
-can just send the file). The menu shows the protocol version (currently v17), and a mismatch is
+can just send the file). The menu shows the protocol version (currently v18), and a mismatch is
 reported as "Version mismatch" when you connect. FakePeer must match too, if you use it.
 
 ## 2. Connect the two PCs (pick one)

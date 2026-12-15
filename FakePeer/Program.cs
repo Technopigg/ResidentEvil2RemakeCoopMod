@@ -36,13 +36,13 @@ using System.Security.Cryptography;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 17; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 18; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
     static int gameBullet;
-    static int gameLooksLike = -1, gameCostume = 1;
+    static int gameLooksLike = -1, gameCostume = 1, gameWeapon = 0;
     static int fakeLooksLike = -1;  // -1: the other lead from the game (Claire if the game is Leon); "leon"/"claire" args force it          // ammo item id of the game player's equipped gun
     static int moveMode;  // 0 follow, 1 circle, 2 stand still ('m' cycles)
     static bool standSet; static float standX, standY, standZ, standYaw; static byte[] standAnim;
@@ -192,7 +192,8 @@ static class FakePeer {
                 lastSentX = x; lastSentY = y; lastSentZ = z;
                 Send(to, w => { w.Write(MsgState); w.Write(++seq); w.Write(true); w.Write(x); w.Write(y); w.Write(z); w.Write(yaw); w.Write(anim); w.Write(gameBullet);
                     int look = fakeLooksLike >= 0 ? fakeLooksLike : (gameLooksLike == 1 ? 0 : 1);
-                    w.Write(look); w.Write(gameCostume); });
+                    w.Write(look); w.Write(gameCostume);
+                    w.Write(gameWeapon); }); // holds the same gun as you, so the body's gun can be checked solo
                 SendChaseClaim(to);
 
                 if (now - lastPing >= 1000) {
@@ -326,6 +327,12 @@ FakePeer debug commands (click this window, then press a key):
         byte ev = r.ReadByte();
         switch (ev) {
             case EvNotice: Console.WriteLine("Game says: " + r.ReadString()); break;
+            case EvDoor: {
+                byte kind = r.ReadByte(); string name = r.ReadString(); r.ReadSingle(); r.ReadSingle(); r.ReadSingle();
+                bool en = r.ReadBoolean(); int side = r.ReadInt32(); bool full = r.ReadBoolean();
+                Console.WriteLine(kind == 0 ? $"The game unlocked door {name}" : $"The game pushed door {name} {(en ? "open" : "shut")} (side {side}{(full ? ", all the way" : "")})");
+                break;
+            }
             case EvSave: Console.WriteLine(r.ReadByte() == 0 ? "The game (host) saved; a real guest would autosave now" : "The game (guest) tried to save and asks the host to save (press c)"); break;
             case EvDowned: {
                 byte st = r.ReadByte();
@@ -450,6 +457,7 @@ FakePeer debug commands (click this window, then press a key):
                         lock (histLock) history.Enqueue((clock.ElapsedMilliseconds, rx, ry, rz, ryaw, anim));
                         gameBullet = r.ReadInt32();
                         gameLooksLike = r.ReadInt32(); int gc = r.ReadInt32(); if (gc >= 0) gameCostume = gc;
+                        if (r.BaseStream.Length - r.BaseStream.Position >= 4) gameWeapon = r.ReadInt32();
                         break;
                     }
                     case MsgReliable: {

@@ -237,3 +237,16 @@ aren't mapped.
   (MENU_PAUSE / INVENTORY / ITEM_DETAIL) is rewritten to NONE, and the matching end too. The menu opens as
   usual, but zombies keep moving and can hurt you while you're in it. Cutscene, loading and event pauses are
   untouched. Menu toggle (Downed and revive section).
+
+## After the first two-PC session (protocol v18)
+
+- P2's body holds P2's equipped gun (its own copy of the weapon prefab, scripts and colliders off,
+  hung from the joint your own gun uses), and its flashlight piece is attached like yours.
+- Colliders on P2's body are switched off so it no longer blocks aiming beside it.
+- Doors: pushing a door open and unlocking one with a key are sent to the other game and replayed.
+  An unlock for a door that isn't loaded yet waits until it is. Fallback button: Doors > Unlock the
+  nearest locked door.
+- Smoother partner animation: motion changes blend over a few frames (slider), and small frame drift
+  is left alone. Zombies P2 is fighting copy P2's position and facing every packet, and P2's body is
+  placed unsmoothed while one is on them, so grabs line up better.
+- The body's object tree is written to `%LOCALAPPDATA%\RE2Coop\hierarchy.txt` once per game run.
