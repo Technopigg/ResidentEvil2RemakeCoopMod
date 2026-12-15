@@ -250,3 +250,15 @@ aren't mapped.
   is left alone. Zombies P2 is fighting copy P2's position and facing every packet, and P2's body is
   placed unsmoothed while one is on them, so grabs line up better.
 - The body's object tree is written to `%LOCALAPPDATA%\RE2Coop\hierarchy.txt` once per game run.
+
+## Protocol v19
+
+- Levers (GimmickLever.OnChangeLever, replayed with applyTurnedOn) and key item uses on gimmicks
+  (TriggerUseItem.setHasUsed, replayed with forceSetHasUsed + onDoneAll) count in both games. Key items
+  themselves stay one copy.
+- Files (UIFileManager.getFile) and maps (UIMapManager.getMap) go to both players.
+- Zombie ownership is sticky (1.5 m margin, host wins a double claim), so a zombie doesn't change
+  hands mid-attack.
+- Cutscene detection asks ObjectUpdateAndDrawRestrictManager.isRestricted instead of counting calls
+  (the guest stayed dressed as the lead after a cutscene).
+- F10 teleport to P2, F11 bring P2 to you.

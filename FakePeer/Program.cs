@@ -36,9 +36,9 @@ using System.Security.Cryptography;
 using System.Threading;
 
 static class FakePeer {
-    const int ProtocolVersion = 18; // keep in sync with CoopNet.cs
+    const int ProtocolVersion = 19; // keep in sync with CoopNet.cs
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5, MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13, EvSummon = 14;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13, EvSummon = 14, EvWorld = 15;
     static uint nextEventId = 1;
     static readonly System.Collections.Generic.HashSet<uint> seenEvents = new();
     static int gameBullet;
@@ -328,6 +328,12 @@ FakePeer debug commands (click this window, then press a key):
         switch (ev) {
             case EvNotice: Console.WriteLine("Game says: " + r.ReadString()); break;
             case EvSummon: Console.WriteLine($"The game asked FakePeer to come to ({r.ReadSingle():F1}, {r.ReadSingle():F1}, {r.ReadSingle():F1})"); break;
+            case EvWorld: {
+                byte kind = r.ReadByte(); string name = r.ReadString(); r.ReadSingle(); r.ReadSingle(); r.ReadSingle(); int a = r.ReadInt32(); r.ReadInt32();
+                string what = kind switch { 1 => $"pulled lever {name} {(a != 0 ? "up" : "down")}", 2 => $"used item {a} on {name}", 3 => $"found file {a}", 4 => $"found map {a}", _ => "did something" };
+                Console.WriteLine("The game " + what);
+                break;
+            }
             case EvDoor: {
                 byte kind = r.ReadByte(); string name = r.ReadString(); r.ReadSingle(); r.ReadSingle(); r.ReadSingle();
                 bool en = r.ReadBoolean(); int side = r.ReadInt32(); bool full = r.ReadBoolean();

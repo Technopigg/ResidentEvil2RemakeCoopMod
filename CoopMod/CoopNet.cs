@@ -20,7 +20,7 @@ using REFrameworkNET.Attributes;
 using REFrameworkNET.Callbacks;
 
 public class CoopNet {
-    const int ProtocolVersion = 18; // 18: doors + partner gun; 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate; 16: revive carries position; 17: save sync
+    const int ProtocolVersion = 19; // 19: levers, key item uses, files, maps; 18: doors + partner gun; 2: yaw; 3: anim layers; 4: equipped ammo + events; 5: appearance; 6: pickup sync; 7: boxed keys; 8: keys handed back on reconnect; 9: flag sync; 10: enemies; 11: cutscenes; 12: enemy kind; 13: enemy animation; 14: downed/revive; 15: out + spectate; 16: revive carries position; 17: save sync
     const byte MsgHello = 1, MsgPing = 2, MsgPong = 3, MsgState = 4, MsgBye = 5;
     const int SendIntervalMs = 50;        // 20 position updates a second
     const int TimeoutMs = 5000;           // peer counts as gone after 5 s of silence
@@ -975,6 +975,7 @@ public class CoopNet {
         DrawEnemyUI();
         DrawCutsceneUI();
         DrawDoorUI();
+        DrawWorldShareUI();
         DrawBodyExtrasUI();
         DrawDownedUI();
         DrawTestToolsUI();
@@ -1244,7 +1245,7 @@ public class CoopNet {
     // or lost.
 
     const byte MsgReliable = 6, MsgAck = 7, MsgEnemies = 8;
-    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13, EvSummon = 14;
+    const byte EvNotice = 1, EvItemGift = 2, EvGiftRefused = 3, EvAmmoRequest = 4, EvWeaponFound = 5, EvPickupTaken = 6, EvKeysBoxed = 7, EvFlag = 8, EvCutscene = 9, EvDowned = 10, EvRevive = 11, EvSave = 12, EvDoor = 13, EvSummon = 14, EvWorld = 15;
     const byte GiftItem = 0, GiftWeapon = 1;
 
     class PendingEvent { public uint Id; public byte[] Data; public long LastSend; public int Tries; public Action OnFail; }
@@ -1594,6 +1595,13 @@ public class CoopNet {
             case EvNotice:
                 Toast(r.ReadString());
                 break;
+            case EvWorld: {
+                byte kind = r.ReadByte(); string name = r.ReadString();
+                float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle();
+                int a = r.ReadInt32(), b = r.ReadInt32();
+                lock (s_worldIn) s_worldIn.Add((kind, name, x, y, z, a, b));
+                break;
+            }
             case EvSummon: {
                 float x = r.ReadSingle(), y = r.ReadSingle(), z = r.ReadSingle();
                 if (!s_out && !s_downed) { RequestTeleport(x, y, z); Toast("P2 brought you to them"); }
@@ -2118,7 +2126,22 @@ public class CoopNet {
     static readonly int[] s_sceneRestricts = new int[32];
     // CUT_SCENE, GIMMICK_DEMO_PLEM, GIMMICK_DEMO_EM_ONLY, GIMMICK_MOVE_ACTOR, MOVIE: in-engine scenes
     static bool IsSceneRestrict(ulong t) => t == 12 || t == 13 || t == 14 || t == 15 || t == 18;
-    static bool InAnyScene() { if (s_inCutscene) return true; foreach (int i in new[] { 12, 13, 14, 15, 18 }) if (s_sceneRestricts[i] > 0) return true; return false; }
+    // Ask the restrict manager itself (counting start/end calls drifted and left the guest dressed as the
+    // lead after a cutscene). Checked 4 times a second.
+    static bool s_sceneCached; static long s_sceneCheckedAt;
+    static bool InAnyScene() {
+        if (s_inCutscene) return true;
+        long now = s_clock.ElapsedMilliseconds;
+        if (now - s_sceneCheckedAt < 250) return s_sceneCached;
+        s_sceneCheckedAt = now;
+        bool any = false;
+        try {
+            var rm = API.GetManagedSingletonT<app.ropeway.ObjectUpdateAndDrawRestrictManager>();
+            if (rm != null) foreach (int i in new[] { 12, 13, 14, 15, 18 }) if (rm.isRestricted((app.ropeway.ObjectUpdateAndDrawRestrictManager.RestrictType)i)) { any = true; break; }
+        } catch { }
+        s_sceneCached = any;
+        return any;
+    }
 
     // Esc (pause/options) menu: the game opens it through MainFlowManager.goPause / GUIMaster.openPause.
     // While connected, any pause request made right as it opens is skipped like the map's.
@@ -3695,7 +3718,7 @@ public class CoopNet {
     // Known gap: each game's zombies still pick their targets from that game's own player.
     static bool s_syncEnemies = true;
     struct EnemyNet { public Guid Id; public bool Owned; public float X, Y, Z, Yaw; public int Hp, Kind; public LayerState Anim; }
-    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; public ulong SensorAddr; public bool Puppet, KilledByPartner; }
+    class LocalEnemy { public app.ropeway.EnemyController Ctrl; public via.GameObject Go; public app.ropeway.EnemyHitPointController Hp; public int Kind; public app.ropeway.EnemyHateController Hate; public long PartnerOwnsUntil; public bool ChasingGhost; public long NextTargetPush, LogTargetAt; public ulong SensorAddr; public bool Puppet, KilledByPartner, Mine; }
     static readonly Dictionary<Guid, LocalEnemy> s_enemies = new();
     static readonly object s_enemyInLock = new();
     static List<EnemyNet> s_enemyIn;
@@ -3759,6 +3782,27 @@ public class CoopNet {
         return dm < dp || (dm == dp && s_role == Role.Host);
     }
 
+    // Ownership that doesn't flip back and forth: the owner keeps a zombie until the other player is
+    // clearly (1.5 m) nearer, and if both games claim one, the host keeps it. A zombie that changed
+    // hands mid-attack ran a different attack on each screen.
+    static bool IOwnSticky(LocalEnemy le, float ex, float ez) {
+        if (!s_remoteHasPlayer) { le.Mine = true; return true; }
+        if ((s_downed || s_out) && !s_partnerDowned) { le.Mine = false; return false; }
+        if ((s_partnerDowned || s_partnerOut) && !s_downed) { le.Mine = true; return true; }
+        float dm = MathF.Sqrt((ex - s_localX) * (ex - s_localX) + (ez - s_localZ) * (ez - s_localZ));
+        float dp = MathF.Sqrt((ex - s_remoteX) * (ex - s_remoteX) + (ez - s_remoteZ) * (ez - s_remoteZ));
+        bool partnerClaims = s_clock.ElapsedMilliseconds < le.PartnerOwnsUntil;
+        const float margin = 1.5f;
+        if (le.Mine) {
+            if (dp + margin < dm) le.Mine = false;                       // P2 is clearly nearer now
+            else if (partnerClaims && s_role == Role.Guest) le.Mine = false; // both claim: the host keeps it
+        } else {
+            if (!partnerClaims) le.Mine = dm <= dp;                      // nobody has it: nearest takes it
+            else if (dm + margin < dp && s_role == Role.Host) le.Mine = true;
+        }
+        return le.Mine;
+    }
+
     static void UpdateEnemies(long now) {
         if (!s_syncEnemies || s_role == Role.None) {
             foreach (var le in s_enemies.Values) if (le.Puppet) ReleasePuppet(le);
@@ -3796,7 +3840,7 @@ public class CoopNet {
                     var layer = GetMotion(kv.Value.Go)?.getLayer(0);
                     if (layer != null) anim = new LayerState { Bank = layer.MotionBankID, Motion = layer.MotionID, Frame = layer.Frame, Speed = layer.Speed };
                 } catch { }
-                list.Add(new EnemyNet { Id = kv.Key, Owned = IOwn(p.x, p.z), X = p.x, Y = p.y, Z = p.z, Yaw = YawFromQuat(q.x, q.y, q.z, q.w), Hp = hp, Kind = kv.Value.Kind, Anim = anim });
+                list.Add(new EnemyNet { Id = kv.Key, Owned = IOwnSticky(kv.Value, p.x, p.z), X = p.x, Y = p.y, Z = p.z, Yaw = YawFromQuat(q.x, q.y, q.z, q.w), Hp = hp, Kind = kv.Value.Kind, Anim = anim });
                 if (list.Count >= 32) break;
             } catch { }
         }
@@ -4363,6 +4407,169 @@ public class CoopNet {
         }
     }
 
+
+    // ---------------- shared world: levers, key item uses, files, maps ----------------
+    // Lever: GimmickLever.OnChangeLever(turnedUp) runs when someone pulls one; replayed on the other
+    // side with applyTurnedOn(turnedUp, true), which also moves what the lever drives (a shutter).
+    // Key items stay one copy, but using one counts for both: TriggerUseItem.setHasUsed (a medallion
+    // placed in a statue) is replayed with forceSetHasUsed, and if that completes the gimmick, onDoneAll.
+    // Files and maps: UIFileManager.getFile / UIMapManager.getMap are replayed, so both players have them.
+    // Anything aimed at a gimmick that isn't loaded on the other side waits until it is.
+    const byte WLever = 1, WUseItem = 2, WFile = 3, WMap = 4;
+    static bool s_shareWorld = true, s_replayingWorld;
+    static readonly List<(byte kind, string name, float x, float y, float z, int a, int b)> s_worldIn = new();
+    static readonly List<(byte kind, string name, float x, float y, float z, int a, int b)> s_worldPending = new();
+    static readonly Dictionary<string, ManagedObject> s_useItemTriggers = new();
+    static string s_worldShareStatus = "";
+    static int s_worldOut, s_worldIn2;
+    static long s_nextWorldPending;
+
+    static void SendWorld(byte kind, string name, float x, float y, float z, int a, int b) {
+        if (s_role == Role.None || !s_remoteHasPlayer) return;
+        SendEvent(EvWorld, w => { w.Write(kind); w.Write(name ?? ""); w.Write(x); w.Write(y); w.Write(z); w.Write(a); w.Write(b); });
+        s_worldOut++;
+    }
+    static bool NearMe(float x, float z, float r) { float dx = x - s_localX, dz = z - s_localZ; return dx * dx + dz * dz <= r * r; }
+
+    [MethodHook(typeof(app.ropeway.gimmick.action.GimmickLever), nameof(app.ropeway.gimmick.action.GimmickLever.OnChangeLever), MethodHookType.Pre, false)]
+    static PreHookResult OnLeverChanged(Span<ulong> args) {
+        try {
+            if (s_unloaded || s_replayingWorld || !s_shareWorld || args.Length < 3 || !ManagedObject.IsManagedObject(args[1])) return PreHookResult.Continue;
+            var go = ManagedObject.ToManagedObject(args[1]).As<via.Component>().GameObject;
+            var p = go.Transform.Position;
+            if (!NearMe(p.x, p.z, 6f)) return PreHookResult.Continue;
+            bool up = (args[2] & 1) != 0;
+            SendWorld(WLever, go.Name, p.x, p.y, p.z, up ? 1 : 0, 0);
+            API.LogInfo($"[CoopNet] lever {go.Name} {(up ? "up" : "down")}; told P2");
+        } catch { }
+        return PreHookResult.Continue;
+    }
+
+    static string TriggerKey(app.ropeway.gimmick.action.Trigger t, out float x, out float y, out float z) {
+        var owner = t.Owner; var p = owner.Transform.Position; x = p.x; y = p.y; z = p.z;
+        return owner.Name + "#" + t.Index;
+    }
+
+    static readonly HashSet<ulong> s_useItemSeen = new();
+    static void RememberUseItem(ulong addr) {
+        if (!s_useItemSeen.Add(addr)) return; // checkValid runs every frame near a gimmick: only look once
+        try {
+            if (!ManagedObject.IsManagedObject(addr)) return;
+            var mo = ManagedObject.ToManagedObject(addr);
+            var t = mo.As<app.ropeway.gimmick.action.Trigger>();
+            string key = TriggerKey(t, out float _x, out float _y, out float _z);
+            if (!s_useItemTriggers.TryGetValue(key, out var old) || old.GetAddress() != addr) {
+                if (old != null) try { old.ReleaseIfGlobalized(); } catch { }
+                s_useItemTriggers[key] = mo.Globalize(); // newest copy (an area reload makes new trigger objects)
+            }
+        } catch { }
+    }
+
+    [MethodHook(typeof(app.ropeway.gimmick.action.TriggerUseItem), nameof(app.ropeway.gimmick.action.TriggerUseItem.checkValid), MethodHookType.Pre, false)]
+    static PreHookResult OnUseItemSeen(Span<ulong> args) {
+        if (!s_unloaded && args.Length >= 2 && s_role != Role.None) RememberUseItem(args[1]);
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.gimmick.action.TriggerUseItem), nameof(app.ropeway.gimmick.action.TriggerUseItem.setHasUsed), MethodHookType.Pre, false)]
+    static PreHookResult OnItemUsedOnGimmick(Span<ulong> args) {
+        try {
+            if (s_unloaded || s_replayingWorld || !s_shareWorld || args.Length < 3) return PreHookResult.Continue;
+            if (!ManagedObject.IsManagedObject(args[1]) || !ManagedObject.IsManagedObject(args[2])) return PreHookResult.Continue;
+            RememberUseItem(args[1]);
+            var t = ManagedObject.ToManagedObject(args[1]).As<app.ropeway.gimmick.action.Trigger>();
+            var wk = ManagedObject.ToManagedObject(args[2]).As<app.ropeway.gimmick.action.TriggerUseItem.ItemWork>();
+            int item = (int)wk.ItData.ItemId;
+            string key = TriggerKey(t, out float x, out float y, out float z);
+            SendWorld(WUseItem, key, x, y, z, item, 0);
+            API.LogInfo($"[CoopNet] used {(app.ropeway.gamemastering.Item.ID)item} on {key}; told P2");
+        } catch (Exception e) { API.LogInfo("[CoopNet] item use share failed: " + e.Message); }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.gamemastering.UIFileManager), nameof(app.ropeway.gamemastering.UIFileManager.getFile), MethodHookType.Pre, false)]
+    static PreHookResult OnGotFile(Span<ulong> args) {
+        if (!s_unloaded && !s_replayingWorld && s_shareWorld && args.Length >= 3) {
+            int id = (int)(args[2] & 0xFFFFFFFF);
+            SendWorld(WFile, "", 0, 0, 0, id, 0);
+            API.LogInfo($"[CoopNet] got file {id}; shared with P2");
+        }
+        return PreHookResult.Continue;
+    }
+
+    [MethodHook(typeof(app.ropeway.gamemastering.UIMapManager), nameof(app.ropeway.gamemastering.UIMapManager.getMap), MethodHookType.Pre, false)]
+    static PreHookResult OnGotMap(Span<ulong> args) {
+        if (!s_unloaded && !s_replayingWorld && s_shareWorld && args.Length >= 3) {
+            int id = (int)(args[2] & 0xFFFFFFFF);
+            SendWorld(WMap, "", 0, 0, 0, id, 0);
+            API.LogInfo($"[CoopNet] got map {(app.ropeway.gamemastering.Item.ID)id}; shared with P2");
+        }
+        return PreHookResult.Continue;
+    }
+
+    // true when done (or impossible), false to keep it waiting
+    static bool ApplyWorld((byte kind, string name, float x, float y, float z, int a, int b) e) {
+        s_replayingWorld = true;
+        try {
+            switch (e.kind) {
+                case WFile:
+                    API.GetManagedSingletonT<app.ropeway.gamemastering.UIFileManager>()?.getFile((app.ropeway.File.ID)e.a);
+                    s_worldShareStatus = $"P2 found file {e.a}: you have it too"; Toast("P2 found a file: it's in your files too");
+                    return true;
+                case WMap:
+                    API.GetManagedSingletonT<app.ropeway.gamemastering.UIMapManager>()?.getMap((app.ropeway.gamemastering.Item.ID)e.a);
+                    s_worldShareStatus = $"P2 found map {(app.ropeway.gamemastering.Item.ID)e.a}: you have it too"; Toast("P2 found a map: it's on your map too");
+                    return true;
+                case WLever: {
+                    s_leverType ??= app.ropeway.gimmick.action.GimmickLever.REFType.GetRuntimeType().As<_System.Type>();
+                    foreach (var c in via.SceneManager.CurrentScene.findComponents(s_leverType)) {
+                        if (c == null) continue;
+                        var go = (c as IObject).As<via.Component>().GameObject;
+                        if ((go.Name ?? "") != e.name) continue;
+                        var p = go.Transform.Position; float dx = p.x - e.x, dz = p.z - e.z;
+                        if (dx * dx + dz * dz > 2.5f * 2.5f) continue;
+                        (c as IObject).As<app.ropeway.gimmick.action.GimmickLever>().applyTurnedOn(e.a != 0, true);
+                        s_worldShareStatus = $"P2 pulled lever {e.name}: pulled here too";
+                        API.LogInfo("[CoopNet] " + s_worldShareStatus);
+                        return true;
+                    }
+                    return false;
+                }
+                case WUseItem: {
+                    if (!s_useItemTriggers.TryGetValue(e.name, out var mo)) return false;
+                    var tu = mo.As<app.ropeway.gimmick.action.TriggerUseItem>();
+                    tu.forceSetHasUsed((app.ropeway.gamemastering.Item.ID)e.a);
+                    bool all = false; try { all = tu.hasDoneAll(); } catch { }
+                    if (all) { try { tu.onDoneAll(); } catch (Exception ex) { API.LogInfo("[CoopNet] onDoneAll failed: " + ex.Message); } }
+                    s_worldShareStatus = $"P2 used {(app.ropeway.gamemastering.Item.ID)e.a} on {e.name}: counted here too{(all ? " (that completed it)" : "")}";
+                    API.LogInfo("[CoopNet] " + s_worldShareStatus);
+                    return true;
+                }
+            }
+        } catch (Exception ex) { s_worldShareStatus = "World share failed: " + ex.Message; API.LogInfo("[CoopNet] " + s_worldShareStatus); return true; }
+        finally { s_replayingWorld = false; }
+        return true;
+    }
+    static _System.Type s_leverType;
+
+    static void UpdateWorldShare(long now) {
+        List<(byte kind, string name, float x, float y, float z, int a, int b)> batch = null;
+        lock (s_worldIn) { if (s_worldIn.Count > 0) { batch = new(s_worldIn); s_worldIn.Clear(); } }
+        if (batch != null) foreach (var e in batch) { s_worldIn2++; if (!ApplyWorld(e)) { s_worldPending.Add(e); s_worldShareStatus = $"P2 changed {e.name}; it changes here when you get there"; } }
+        if (s_worldPending.Count > 0 && now >= s_nextWorldPending) {
+            s_nextWorldPending = now + 2000;
+            for (int i = s_worldPending.Count - 1; i >= 0; i--) if (ApplyWorld(s_worldPending[i])) s_worldPending.RemoveAt(i);
+        }
+    }
+
+    static void DrawWorldShareUI() {
+        if (!ImGui.TreeNode("Shared world: levers, key item uses, files, maps")) return;
+        ImGui.Checkbox("Share levers, key item uses, files and maps", ref s_shareWorld);
+        ImGui.Text($"Sent {s_worldOut}, received {s_worldIn2}, waiting {s_worldPending.Count}, item slots known {s_useItemTriggers.Count}");
+        if (s_worldShareStatus.Length > 0) ImGui.TextWrapped(s_worldShareStatus);
+        ImGui.TreePop();
+    }
+
     static void DrawDoorUI() {
         if (!ImGui.TreeNode("Doors")) return;
         ImGui.Checkbox("Sync doors (push-open and key unlocks)", ref s_syncDoors);
@@ -4424,6 +4631,7 @@ public class CoopNet {
         UpdateEnemies(now);
         UpdateCutscenes(now);
         UpdateDoors(now);
+        UpdateWorldShare(now);
         UpdateSaves(now);
         if (s_menuPauseLog != null) { API.LogInfo("[CoopNet] " + s_menuPauseLog); s_menuPauseLog = null; }
         if (s_openTradeBoxRequested) { s_openTradeBoxRequested = false; OpenTradeBox(); }
