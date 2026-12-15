@@ -237,7 +237,7 @@ public class CoopNet {
             var player = API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer;
             ulong addr = player != null ? (player as IObject).GetAddress() : 0;
             if (addr != 0 && addr != s_lastPlayerAddr) {
-                if (s_lastPlayerAddr != 0) { s_playerChangedAt = now; API.LogInfo("[CoopNet] new player object (load or respawn)"); }
+                if (s_lastPlayerAddr != 0) { s_playerChangedAt = now; s_gameOverAllowed = false; API.LogInfo("[CoopNet] new player object (load or respawn)"); }
                 s_lastPlayerAddr = addr;
             }
         } catch { }
@@ -291,6 +291,7 @@ public class CoopNet {
             if (s_ghost == null && s_lastSpawnIndex >= 0) s_respawnAt = now + 500;
             SendBoxedKeys();
         }
+        if (s_respawnAt >= 0 && now >= s_respawnAt && SaveBusy()) s_respawnAt = now + 1000; // never spawn mid-save
         if (s_respawnAt >= 0 && now >= s_respawnAt) {
             s_respawnAt = -1;
             if (s_ghost == null && s_lastSpawnIndex >= 0 && s_role != Role.None && s_remoteHasPlayer) {
@@ -300,7 +301,8 @@ public class CoopNet {
         }
         // Partner body appears by itself once the partner is in the game (unless you removed it by hand).
         if (s_autoPartnerBody && !s_bodyRemovedByHand && s_ghost == null && s_respawnAt < 0
-            && s_role != Role.None && s_remoteHasPlayer && now >= s_nextAutoBody) {
+            && s_role != Role.None && s_remoteHasPlayer && now >= s_nextAutoBody
+            && s_lastHeardMs >= 0 && now - s_lastHeardMs < 2000 && !s_peerGone && !SaveBusy() && !s_inCutscene) {
             s_nextAutoBody = now + 3000; // first try may only start loading the prefab
             API.LogInfo("[CoopNet] partner is in the game, adding their body");
             SpawnPartnerBody();
@@ -402,6 +404,10 @@ public class CoopNet {
 
     static int s_lastSpawnIndex = -1;    // so the body can come back after a save or a reconnect
     static long s_respawnAt = -1;
+    static bool SaveBusy() {
+        try { var sm = API.GetManagedSingletonT<app.ropeway.gamemastering.SaveDataManager>(); return sm != null && sm.IsBusy; }
+        catch { return false; }
+    }
     static volatile bool s_peerGone, s_peerBack;
 
     static volatile bool s_partnerBodyRequested;
@@ -647,7 +653,8 @@ public class CoopNet {
     // Copy my player's dynamic motion banks onto the body, so a body built on another skeleton
     // (Claire's) can still play the motions the other player's game sends (Leon's bank 10000 etc).
     static volatile bool s_borrowBanksRequested;
-    static bool s_borrowedBanks; // once per spawned body
+    static bool s_borrowedBanks;
+    static long s_nextBorrow;
     static void BorrowBanks() {
         try {
             var mine = GetMotion(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
@@ -716,7 +723,9 @@ public class CoopNet {
             layer.Speed = want.Speed;
             applied++;
         }
-        if (missing > 0 && !s_borrowedBanks) { s_borrowedBanks = true; BorrowBanks(); return; } // automatic, once per body
+        // my own loaded banks change (weapons, situations), so borrow again when the partner needs one the body lacks
+        long nowB = s_clock.ElapsedMilliseconds;
+        if (missing > 0 && nowB >= s_nextBorrow) { s_nextBorrow = nowB + 2000; s_borrowedBanks = true; BorrowBanks(); return; }
         s_animStatus = $"Anim: {applied}/{n} layers synced" + (missing > 0 ? $", {missing} need bank {s_missingBank} which this body lacks" : "")
                      + $"  (body has {ghostLayers} layers)";
     }
@@ -1282,7 +1291,11 @@ public class CoopNet {
     // F5: ask the partner for ammo for my equipped weapon. F6: send the partner ammo for theirs.
     const int AmmoAskAmount = 15;
     static bool s_autoShareAmmo = true;   // answer F5 requests automatically
+    static long s_lastAmmoAsk;
     static void RequestAmmo() {
+        long nowA = s_clock.ElapsedMilliseconds;
+        if (nowA - s_lastAmmoAsk < 1500) return; // a held key or button repeats; one ask is enough
+        s_lastAmmoAsk = nowA;
         if (s_localMainBullet == 0) { Toast("Equip a gun first"); return; }
         if (!InGiveRange(out var dist)) { Toast(TooFar(dist)); return; }
         int bullet = s_localMainBullet;
@@ -1859,9 +1872,15 @@ public class CoopNet {
     [MethodHook(typeof(app.ropeway.ObjectUpdateAndDrawRestrictManager), nameof(app.ropeway.ObjectUpdateAndDrawRestrictManager.requestRestrictStart), MethodHookType.Pre, false)]
     static PreHookResult OnRestrictStart(Span<ulong> args) {
         try {
-            if (s_unloaded || !s_noMenuPause || s_role == Role.None || !s_remoteHasPlayer || args.Length < 3) return PreHookResult.Continue;
+            if (s_unloaded || args.Length < 3) return PreHookResult.Continue;
             ulong t = args[2] & 0xFFFFFFFF;
-            if (!IsMenuPause(t)) return PreHookResult.Continue;
+            if (t < 32) {
+                if (!s_restrictSeen[t]) { s_restrictSeen[t] = true; API.LogInfo($"[CoopNet] restrict type {t} seen for the first time"); }
+                if (IsSceneRestrict(t)) s_sceneRestricts[t]++;
+            }
+            if (!s_noMenuPause || s_role == Role.None || !s_remoteHasPlayer) return PreHookResult.Continue;
+            bool escPause = s_clock.ElapsedMilliseconds < s_escPauseUntil && t != 1 && t != 20 && !IsSceneRestrict(t); // the Esc menu's own pause, whatever type it uses
+            if (!IsMenuPause(t) && !escPause) return PreHookResult.Continue;
             args[2] = 0; // NONE: nothing gets frozen
             s_skippedOpen[t]++; s_menuPausesSkipped++;
             s_menuPauseLog = $"menu pause {t} skipped (world keeps running for P2)";
@@ -1876,10 +1895,38 @@ public class CoopNet {
             if (s_unloaded || args.Length < 3) return PreHookResult.Continue;
             ulong t = args[2] & 0xFFFFFFFF;
             if (t < 32 && s_skippedOpen[t] > 0) { s_skippedOpen[t]--; args[2] = 0; } // only the ones we skipped
+            else if (t < 32 && IsSceneRestrict(t) && s_sceneRestricts[t] > 0) s_sceneRestricts[t]--;
         } catch { }
         return PreHookResult.Continue;
     }
     static volatile string s_menuPauseLog;
+    static readonly bool[] s_restrictSeen = new bool[32];
+    static readonly int[] s_sceneRestricts = new int[32];
+    // CUT_SCENE, GIMMICK_DEMO_PLEM, GIMMICK_DEMO_EM_ONLY, GIMMICK_MOVE_ACTOR, MOVIE: in-engine scenes
+    static bool IsSceneRestrict(ulong t) => t == 12 || t == 13 || t == 14 || t == 15 || t == 18;
+    static bool InAnyScene() { if (s_inCutscene) return true; foreach (int i in new[] { 12, 13, 14, 15, 18 }) if (s_sceneRestricts[i] > 0) return true; return false; }
+
+    // Esc (pause/options) menu: the game opens it through MainFlowManager.goPause / GUIMaster.openPause.
+    // While connected, any pause request made right as it opens is skipped like the map's.
+    static long s_escPauseUntil;
+    [MethodHook(typeof(app.ropeway.gamemastering.MainFlowManager), nameof(app.ropeway.gamemastering.MainFlowManager.goPause), MethodHookType.Pre, false)]
+    static PreHookResult OnGoPause(Span<ulong> args) {
+        if (!s_unloaded && s_noMenuPause && s_role != Role.None) { s_escPauseUntil = s_clock.ElapsedMilliseconds + 1500; API.LogInfo("[CoopNet] Esc menu opening"); }
+        return PreHookResult.Continue;
+    }
+    [MethodHook(typeof(app.ropeway.gui.GUIMaster), nameof(app.ropeway.gui.GUIMaster.openPause), MethodHookType.Pre, false)]
+    static PreHookResult OnOpenPause(Span<ulong> args) {
+        if (!s_unloaded && s_noMenuPause && s_role != Role.None) s_escPauseUntil = s_clock.ElapsedMilliseconds + 1500;
+        return PreHookResult.Continue;
+    }
+    // Pausing a cutscene would make it run longer on one screen than the other: while connected the
+    // cutscene keeps playing behind the pause menu.
+    [MethodHook(typeof(app.ropeway.gamemastering.TimelineEventManager), nameof(app.ropeway.gamemastering.TimelineEventManager.pauseEvent), MethodHookType.Pre, false)]
+    static PreHookResult OnCutscenePause(Span<ulong> args) {
+        if (s_unloaded || !s_noMenuPause || s_role == Role.None || !s_remoteHasPlayer) return PreHookResult.Continue;
+        API.LogInfo("[CoopNet] cutscene pause skipped (keeps both screens in step)");
+        return PreHookResult.Skip;
+    }
 
     // The inventory and map draw a still picture of the screen taken when they opened
     // (CameraSystem.captureToTexture). With the world still running, re-take that picture every frame
@@ -1890,7 +1937,8 @@ public class CoopNet {
     [Callback(typeof(LateUpdateBehavior), CallbackType.Post)]
     public static void OnLiveMenuBackground() {
         if (!s_liveMenuBackground || s_unloaded) return;
-        if (s_skippedOpen[2] + s_skippedOpen[3] + s_skippedOpen[4] <= 0) return;
+        int open = 0; for (int i = 0; i < 32; i++) open += s_skippedOpen[i];
+        if (open <= 0) return;
         try { API.GetManagedSingletonT<app.ropeway.camera.CameraSystem>()?.captureToTexture(); }
         catch (Exception e) { if (++s_liveCaptureErrors > 5) { s_liveMenuBackground = false; API.LogInfo("[CoopNet] live menu background off: " + e.Message); } }
     }
@@ -2028,7 +2076,28 @@ public class CoopNet {
         RealDeath(why);
     }
 
+    // The game can end a run without going through the hit point code we watch (a zombie's kill
+    // sequence calls the game over itself). While P2 is still up, turn that game over into "out".
+    static bool s_gameOverAllowed;
+    static PreHookResult DivertGameOver(string which) {
+        try {
+            if (s_unloaded) return PreHookResult.Continue;
+            bool partnerUp = s_role != Role.None && s_remoteHasPlayer && !s_partnerDowned && !s_partnerOut;
+            API.LogInfo($"[CoopNet] game over requested ({which}); allowed={s_gameOverAllowed}, partner up={partnerUp}, out={s_out}");
+            if (s_gameOverAllowed || !s_downedEnabled || !s_spectateEnabled || !partnerUp) return PreHookResult.Continue;
+            if (!s_out) { s_downed = false; UndoDownPose(); GoOut("You died"); }
+            return PreHookResult.Skip;
+        } catch (Exception e) { API.LogInfo("[CoopNet] game over divert failed: " + e.Message); return PreHookResult.Continue; }
+    }
+    [MethodHook(typeof(app.ropeway.gamemastering.MainFlowManager), nameof(app.ropeway.gamemastering.MainFlowManager.goGameOver), MethodHookType.Pre, false)]
+    static PreHookResult OnGoGameOver(Span<ulong> args) => DivertGameOver("goGameOver");
+    [MethodHook(typeof(app.ropeway.gamemastering.MainFlowManager), nameof(app.ropeway.gamemastering.MainFlowManager.goGameOverSimple), MethodHookType.Pre, false)]
+    static PreHookResult OnGoGameOverSimple(Span<ulong> args) => DivertGameOver("goGameOverSimple");
+    [MethodHook(typeof(app.ropeway.gamemastering.MainFlowManager), nameof(app.ropeway.gamemastering.MainFlowManager.goGameOverWhite), MethodHookType.Pre, false)]
+    static PreHookResult OnGoGameOverWhite(Span<ulong> args) => DivertGameOver("goGameOverWhite");
+
     static void RealDeath(string why) {
+        s_gameOverAllowed = true; // both out: the real game over may run
         if (s_out) LeaveOut(false);
         SendEvent(EvDowned, w => w.Write((byte)2));
         Toast(why);
@@ -2045,6 +2114,11 @@ public class CoopNet {
         if (s_clampLog != null) { API.LogInfo("[CoopNet] " + s_clampLog); s_clampLog = null; }
         if (s_pendingDown != 0) { int why = s_pendingDown; s_pendingDown = 0; GoDown(why == 2 ? "finishing move" : "lethal hit"); }
         UpdateOut(now);
+        if (s_freeMeRequested) { s_freeMeRequested = false; FreeMe(); }
+        if (!s_downed && !s_out && now >= s_nextCalmSample) { // remember an ordinary standing/walking motion to get up into
+            s_nextCalmSample = now + 500;
+            try { var l = MyMotion()?.getLayer(0); if (l != null && (l.MotionBankID == 1 || l.MotionBankID == 1000)) { s_calmBank = l.MotionBankID; s_calmMotion = l.MotionID; } } catch { }
+        }
         if (!s_downed) return;
         if (s_role == Role.None || !s_remoteHasPlayer) { GetUp("partner gone", false); return; }
         if (s_partnerDowned) { BleedOut("You're both down"); return; }
@@ -2109,7 +2183,25 @@ public class CoopNet {
     static readonly List<(uint bank, uint id, string name, float end)> s_downCandidates = new();
     static int s_downChoice = -1;
     static bool s_motionsScanned;
-    static uint s_preDownBank, s_preDownMotion;
+    static uint s_preDownBank, s_preDownMotion, s_calmBank, s_calmMotion;
+    static long s_nextCalmSample;
+    static volatile bool s_freeMeRequested;
+    // Menu button for when you're stuck after a revive: drop every co-op restriction, unfreeze all
+    // animation layers, play an ordinary motion and re-place you where you stand.
+    static void FreeMe() {
+        try {
+            s_downed = false; s_poseFrozen = false; s_poseFreezeAt = 0;
+            Restrict(false); RestrictOut(false);
+            var hp = s_myCondition?.HitPointController; if (hp != null) hp.Invincible = false;
+            var m = MyMotion();
+            if (m != null) for (uint i = 0; i < m.getLayerCount(); i++) { var l = m.getLayer(i); if (l != null) l.Speed = 1f; }
+            var l0 = m?.getLayer(0);
+            if (l0 != null && s_calmBank != 0) l0.changeMotion(s_calmBank, s_calmMotion, 0f);
+            WarpMe(s_localX, s_localY, s_localZ);
+            API.LogInfo($"[CoopNet] free me: restrictions off, layers running, motion {s_calmBank}/{s_calmMotion}, re-placed");
+            Toast("Tried to free you");
+        } catch (Exception e) { API.LogInfo("[CoopNet] free me failed: " + e.Message); }
+    }
     static float s_downYawX, s_downYawY, s_downYawZ, s_downYawW;
     static readonly string[] DownWords = { "dead", "death", "die", "down", "crawl", "lie", "lying", "faint", "collapse", "fall" };
 
@@ -2200,7 +2292,12 @@ public class CoopNet {
             var l = MyMotion()?.getLayer(0);
             if (l != null) {
                 l.Speed = 1f;
-                if (s_downPose == 1 && s_preDownBank != 0 && wasFrozen) l.changeMotion(s_preDownBank, s_preDownMotion, 0f); // straight back to standing
+                // straight back to standing: an ordinary motion seen before going down (the motion playing at the
+                // moment of the lethal hit can be a bite or grab, which left you frozen after a revive)
+                if (s_downPose == 1 && wasFrozen) {
+                    if (s_calmBank != 0) l.changeMotion(s_calmBank, s_calmMotion, 0f);
+                    else if (s_preDownBank != 0) l.changeMotion(s_preDownBank, s_preDownMotion, 0f);
+                }
             }
         } catch { }
         Restrict(false);
@@ -2490,6 +2587,7 @@ public class CoopNet {
         if (ImGui.Button("Test: go down now")) s_pendingDown = 1;
         ImGui.SameLine();
         if (ImGui.Button("Test: get up")) s_testGetUp = true;
+        ImGui.SameLine(); if (ImGui.Button("I'm stuck: free me")) s_freeMeRequested = true;
         ImGui.TreePop();
     }
     static volatile bool s_testGetUp, s_replayDown, s_testOut, s_openTradeBoxRequested;
@@ -2628,7 +2726,7 @@ public class CoopNet {
             int want = MyCharacter();
             int have = (int)changer.SurvivorType; // keeps reporting the campaign lead even after change(), so it can't tell us we're dressed
             ulong addr = (changer as IObject).GetAddress();
-            if (s_playAsPartner && (addr != s_selfDressedAddr || want != s_selfDressedAs)) {
+            if (s_playAsPartner && !s_dressedLeadForScene && (addr != s_selfDressedAddr || want != s_selfDressedAs)) {
                 changer.change((app.ropeway.SurvivorDefine.SurvivorType)want, changer.CurrentCostume);
                 s_selfDressedAddr = addr; s_selfDressedAs = want; // once per player object (area loads make a new one)
                 s_charStatus = $"Dressed you as {CharName(want)}";
@@ -3464,6 +3562,10 @@ public class CoopNet {
                 if (dx * dx + dz * dz > 40f * 40f) continue; // only what's around me
                 var q = kv.Value.Go.Transform.Rotation;
                 int hp = kv.Value.Hp?.CurrentHitPoint ?? 0;
+                // a zombie can be dead (down for good, or until it gets back up) with hit points left;
+                // send 0 for any enemy the game says isn't alive, so the other game kills its copy too
+                bool live = true; try { live = kv.Value.Ctrl.IsLive && (kv.Value.Hp?.IsLive ?? true); } catch { }
+                hp = live ? Math.Max(hp, 1) : 0;
                 var anim = new LayerState();
                 try {
                     var layer = GetMotion(kv.Value.Go)?.getLayer(0);
@@ -3854,14 +3956,26 @@ public class CoopNet {
         } catch (Exception e) { Toast("Teleport failed: " + e.Message); }
     }
 
+    static bool s_hideGhostInScenes = true, s_leadInScenes = true, s_dressedLeadForScene;
     static void UpdateCutscenes(long now) {
+        // In my game the cutscenes are the campaign lead's: as the partner, look like the lead while one plays
+        bool scene = InAnyScene();
+        if (s_playAsPartner && s_leadInScenes && scene && !s_dressedLeadForScene) {
+            try {
+                var ch = GetChanger(API.GetManagedSingletonT<app.ropeway.PlayerManager>()?.CurrentPlayer);
+                if (ch != null) { ch.change((app.ropeway.SurvivorDefine.SurvivorType)ScenarioCharacter(), ch.CurrentCostume); API.LogInfo("[CoopNet] cutscene: dressed you as " + CharName(ScenarioCharacter()) + " for it"); }
+            } catch { }
+            s_dressedLeadForScene = true;
+        } else if (s_dressedLeadForScene && !scene) {
+            s_dressedLeadForScene = false; s_selfDressedAddr = 0; s_lastSelfDress = 0; // KeepSelfDressed puts the partner look back
+        }
         if (s_teleportRequested) DoTeleport();
         if (s_cutscenePrompt && now > s_promptUntil) s_cutscenePrompt = false;
         if (s_giftAnswer != 0) { AnswerGift(s_giftAnswer == 1); s_giftAnswer = 0; }
         ExpireGiftOffers(now);
         // hide P2's body while a cutscene plays on my screen
         if (s_ghost != null) {
-            bool hide = s_inCutscene;
+            bool hide = s_hideGhostInScenes && InAnyScene();
             if (hide != s_ghostHiddenForCutscene) {
                 try { s_ghost.DrawSelf = !hide; } catch { }
                 s_ghostHiddenForCutscene = hide;
@@ -3872,6 +3986,8 @@ public class CoopNet {
     static void DrawCutsceneUI() {
         if (!ImGui.TreeNode("Cutscenes and teleport (step 10)")) return;
         ImGui.Checkbox("Tell P2 when a cutscene starts (they can press F7 to join)", ref s_cutsceneNotify);
+        ImGui.Checkbox("Hide P2's body during cutscenes", ref s_hideGhostInScenes);
+        ImGui.Checkbox("As the partner, look like the campaign lead during cutscenes", ref s_leadInScenes);
         ImGui.Text(s_inCutscene ? "A cutscene is playing here" : "No cutscene playing here");
         if (s_cutscenePrompt) {
             ImGui.Text($"P2 is in a cutscene: {s_partnerCutsceneName}");
